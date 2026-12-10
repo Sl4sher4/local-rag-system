@@ -1,4 +1,19 @@
-# 🧠 Lokal Hibrit RAG & Öz-Denetimli Kanıt Sistemi
+# 🧠 Local Hybrid RAG & Self-Reflective Citation System
+
+## 🌐 Overview (English)
+
+A **100% offline, privacy-first enterprise RAG (Retrieval-Augmented Generation)** platform built with **FastAPI**, **Qdrant**, **BAAI/bge-m3**, **BAAI/bge-reranker-v2-m3**, **RapidOCR**, **Ollama (`Qwen2.5:7b`)**, and **Streamlit**. All document ingestion, OCR, vector indexing, reranking, and LLM inference run locally on-device with zero external cloud calls.
+
+Designed to eliminate hallucinations on large, multi-format corpora (PDF, scanned images, DOCX, PPTX, XLSX, CSV, Markdown, and live Web URLs), the pipeline combines **Parent-Child hierarchical chunking** (`600 → 2000` chars), **Dense + Sparse hybrid retrieval** fused via **Qdrant Reciprocal Rank Fusion (RRF)**, **Cross-Encoder precision reranking**, an autonomous **Corrective Agentic RAG** rescue loop that reformulates queries when evidence confidence is low, **two-layer Sandwich Prompt Injection defense**, and **PyMuPDF visual citation highlighting** that renders the original PDF page with yellow bounding-box highlights over the exact source sentences.
+
+**Key Highlights:**
+- **Hybrid Dense + Sparse Search & Cross-Encoder Reranking:** Combines semantic (`Dense`) and exact lexical/code (`Sparse`) vectors via `BAAI/bge-m3` + Qdrant RRF, followed by top-K `bge-reranker-v2-m3` scoring.
+- **Corrective Agentic Retrieval & Visual Grounding:** Autonomous second-pass query reformulation on weak retrieval scores + one-click original PDF page rendering with highlighted evidence spans and offline `RapidOCR` (ONNX Runtime) fallback.
+- **Security & Automated Evaluation:** Two-layer Prompt Injection defense, SSRF / Path Traversal guards, and an 8-scenario automated prompt benchmark suite (`eval_prompt.py`).
+
+---
+
+## 🇹🇷 Türkçe Genel Bakış
 
 **%100 yerel (offline & gizlilik odaklı)** çalışan; **Dense + Sparse hibrit vektör arama**, **Qdrant RRF**, **Cross-Encoder yeniden sıralama (reranking)**, **Parent-Child hiyerarşik parçalama**, **otonom 2. tur kurtarma araması (Corrective Agentic RAG)** ve **orijinal PDF sayfası üzerinde kaynak cümle fosforlama** yeteneklerine sahip kurumsal doküman soru-cevap platformu.
 
