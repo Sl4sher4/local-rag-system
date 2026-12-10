@@ -1,0 +1,28 @@
+# Ortam değişkenleri
+.env
+.env.local
+
+# Sanal ortam ve Python önbelleği
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Yerel vektör veritabanı, yüklenen belgeler ve geçici dosyalar
+qdrant_db/
+stored_docs/
+temp_uploads/
+
+# Canlı çalışma zamanı hata günlüğü ve yerel test belgeleri
+hatalar.md
+test_taranmis_porter.pdf
+test_finans_tablosu.xlsx
+*.log
+
+# IDE ve işletim sistemi dosyaları
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

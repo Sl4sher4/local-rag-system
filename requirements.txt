@@ -1,0 +1,17 @@
+fastapi
+uvicorn
+python-multipart
+python-dotenv
+pydantic-settings
+qdrant-client
+FlagEmbedding
+ollama
+pymupdf4llm
+rapidocr-onnxruntime
+openpyxl
+pandas
+beautifulsoup4
+lxml
+langchain-text-splitters
+streamlit
+requests
