@@ -9,9 +9,16 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL: str = "BAAI/bge-m3"
     RERANKER_MODEL: str = "BAAI/bge-reranker-v2-m3"
     OLLAMA_MODEL: str = "qwen2.5:7b"
+    VISION_MODEL: str = "qwen3-vl:4b-instruct"
+    ROUTER_MODEL: Optional[str] = None
     OLLAMA_NUM_CTX: int = 16384
     INSTRUCTION_FILE: str = "./instruction.txt"
+    RELATION_INSTRUCTION_FILE: str = "./relation_instruction.txt"
+    VISION_INSTRUCTION_FILE: str = "./vision_instruction.txt"
     ERROR_LOG_FILE: str = "./hatalar.md"
+    DATABASE_URL: Optional[str] = None
+    POSTGRES_DATA_DIR: str = "./postgres_db"
+    AUTO_SEED_COMPANY_DB: bool = True
     EMBEDDER_DEVICE: Optional[str] = None
     RERANKER_DEVICE: Optional[str] = None
     USE_FP16: bool = True

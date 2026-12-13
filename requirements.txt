@@ -15,3 +15,5 @@ lxml
 langchain-text-splitters
 streamlit
 requests
+psycopg2-binary
+pixeltable-pgserver

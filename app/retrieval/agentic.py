@@ -98,8 +98,8 @@ def plan_agentic_rescue_queries(
             format="json",
             options={
                 "temperature": 0.0,
-                "num_predict": 260,
-                "num_ctx": 3072,
+                "num_predict": 768,
+                "num_ctx": 6144,
             },
         )
         parsed = json.loads(res["message"]["content"])

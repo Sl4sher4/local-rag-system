@@ -201,8 +201,25 @@ local-rag-system/
 
 ---
 
-## 6. Nasıl Çalıştırılır?
+## 6. Kurumsal Genişleme Fazı (Faz 6–9: PostgreSQL + Function Calling + Bağlı Soru + Vision LLM)
 
-1. Bilgisayarınızda **Ollama** uygulamasının açık olduğundan emin olun.
+Sistem, yalnızca doküman okuyan bir RAG olmaktan çıkarılıp **RTX 4060 (8 GB VRAM)** donanımına özel optimize edilmiş tam teşekküllü bir **Kurumsal Çok-Modlu (Multimodal) Hibrit Yapay Zeka Asistanına** dönüştürüldü:
+
+- **Faz 6 — PostgreSQL 16.15 Kurumsal Şirket Veri Seti & PK/FK Görünümleri (`app/db/postgres.py`, `pages/2_Sirket_Veritabani.py`):**
+  Harici kurulum gerektirmeden `./postgres_db` içinde çalışan gerçek PostgreSQL 16.15 üzerinde `100` ticari ürün, `500` müşteri/tedarikçi cari hesabı, `25` çalışan (`12` satışçı; maaş, ev adresi, telefon, görev), aylık `1.096+` ticari alış-satış hareketi (`13.656` fatura), `11.276` muhasebe fişi ve `2022–2026` 5 yıllık satışçı performansı kuruldu. Türkçe Windows 11'deki `Turkish_Türkiye.1254` `initdb.exe` karakter hatası `--no-locale --encoding=UTF8` ön-başlatmasıyla kalıcı olarak çözüldü.
+- **Faz 7 — Function Calling Yönlendirici, Kendi Kendini Düzelten Text-to-SQL & Sıfır Halüsinasyon Devre Kesicisi (`app/retrieval/tool_router.py`, `app/db/text_to_sql.py`):**
+  Soruya doğrudan cevap vermek yerine önce Ollama `tools` ile `RAG`, `PostgreSQL` veya `Hibrit (RAG + PostgreSQL)` rotası seçilir. Salt-okunur (`SET TRANSACTION READ ONLY`) SQL güvenlik duvarı tüm değiştirici sorguları engeller; `vw_` ön ekini otomatik onarır ve SQL veri döndürmezse LLM çağrısını fiziksel olarak kapatarak sahte rakam uydurulmasını sıfırlar.
+- **Faz 8 — Bağlı Soru İlişki Analizcisi (`relation_instruction.txt`, `app/generation/relation_checker.py`):**
+  Çok turlu sohbette yeni sorunun önceki turlarla bağlantılı olup olmadığı ayrı bir talimatla denetlenir; ilişkiliyse zamirler çözülür, bağımsız yeni konuysa eski sohbet geçmişi izole edilerek bağlam kirlenmesi önlenir.
+- **Faz 9 — Vision LLM Görsel ve El Yazısı Okuyucu (`qwen3-vl:4b-instruct`, `vision_instruction.txt`, `app/ingestion/vision_llm.py`):**
+  `.jpg / .png / .webp` görsellerde önce içinde okunabilir yazı olup olmadığı (`has_readable_text`) denetlenir; çift dilli (Türkçe + İngilizce) el yazısı defter fotoğrafları `%100 GPU` üzerinde ~12 saniyede okunup yanıta işlenir, yazısız görsellerde uydurma yapılmaz.
+- **Faz 10 — Asenkron Arka Plan Arama İşçisi & Mayın Tarlası Canlı Bildirim Motoru (`/ask/async`, `app/ui_notifier.py`, `pages/1_Mayin_Tarlasi.py`):**
+  Arama başlatıldıktan sonra Mayın Tarlası sekmesine geçilse bile sorgu arka planda kesintisiz devam eder; oyunu sıfırlamayan canlı yüzde çubuğu ve yanıt bittiğinde sesli/görsel bildirim verir.
+
+---
+
+## 7. Nasıl Çalıştırılır?
+
+1. Bilgisayarınızda **Ollama** uygulamasının açık olduğundan emin olun (`qwen2.5:7b` ve `qwen3-vl:4b-instruct` kurulu).
 2. Proje klasöründeki **`baslat.bat`** dosyasına çift tıklayın *(veya terminalde `python -u run.py` yazın)*.
-3. Tarayıcınızda otomatik açılan **`http://localhost:8501`** ekranından belgelerinizi yükleyip sorularınızı sorun!
+3. Tarayıcınızda otomatik açılan **`http://localhost:8501`** ekranından belgelerinizi/el yazısı fotoğraflarınızı yükleyip hem dokümanlara hem de PostgreSQL şirket veritabanına sorularınızı sorun!

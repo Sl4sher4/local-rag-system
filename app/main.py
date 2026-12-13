@@ -1,17 +1,29 @@
+import base64
 import json
 import os
 import re
 import shutil
+import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Any, Optional
 from fastapi import FastAPI, UploadFile, File, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from app.core.error_logger import get_error_log_path, log_error, read_error_log
+from app.db.postgres import company_db, validate_readonly_sql
+from app.db.text_to_sql import run_text_to_sql
 from app.ingestion.loader import load_pdf
-from app.ingestion.multi_loader import SUPPORTED_EXTENSIONS, load_any_document, load_web_url
+from app.ingestion.multi_loader import IMAGE_EXTENSIONS, SUPPORTED_EXTENSIONS, load_any_document, load_web_url
+from app.ingestion.vision_llm import (
+    analyze_image_with_vision_llm,
+    get_vision_instruction_path,
+    load_vision_instruction,
+    save_vision_instruction,
+)
 from app.ingestion.chunker import chunk_pages
 from app.retrieval.agentic import (
     is_stub_or_index_chunk,
@@ -20,6 +32,7 @@ from app.retrieval.agentic import (
 )
 from app.retrieval.embedder import embedder
 from app.retrieval.page_renderer import get_docs_dir, render_highlighted_page
+from app.retrieval.tool_router import route_question_with_tools
 from app.retrieval.vector_store import vector_store
 from app.retrieval.reranker import reranker
 from app.generation.llm import (
@@ -30,6 +43,12 @@ from app.generation.llm import (
     save_system_instruction,
     stream_answer,
 )
+from app.generation.relation_checker import (
+    analyze_question_relation,
+    get_relation_instruction_path,
+    load_relation_instruction,
+    save_relation_instruction,
+)
 
 UPLOAD_DIR = "./temp_uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
@@ -37,32 +56,59 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Sunucu açılışında Qdrant ve modelleri hazırlar; ilk yüklemede timeout yaşanmasını önler."""
-    print("[Başlangıç 1/3] Qdrant veritabanı hazırlanıyor...", flush=True)
+    """Sunucu açılışında Qdrant, PostgreSQL ve BGE modellerini hazırlar; ilk yüklemede timeout yaşanmasını önler."""
+    print("[Başlangıç 1/4] Qdrant vektör veritabanı hazırlanıyor...", flush=True)
     vector_store.initialize()
+    if os.environ.get("SKIP_POSTGRES_INIT") != "1":
+        print("[Başlangıç 2/4] PostgreSQL kurumsal şirket veritabanı hazırlanıyor...", flush=True)
+        try:
+            db_stats = company_db.ensure_initialized_and_seeded()
+            print(
+                f"   ✅ PostgreSQL hazır ({db_stats['urun_sayisi']} ürün, "
+                f"{db_stats['cari_sayisi']} cari, {db_stats['ticari_hareket_sayisi']:,} ticari hareket).",
+                flush=True,
+            )
+        except Exception as db_exc:
+            print(f"   ⚠️ PostgreSQL başlangıç uyarısı: {db_exc}", flush=True)
     if os.environ.get("SKIP_MODEL_PRELOAD") != "1":
-        print("[Başlangıç 2/3] BGE-M3 Embedding modeli belleğe alınıyor...", flush=True)
+        print("[Başlangıç 3/4] BGE-M3 Embedding modeli belleğe alınıyor...", flush=True)
         embedder.load()
-        print("[Başlangıç 3/3] BGE-Reranker modeli belleğe alınıyor...", flush=True)
+        print("[Başlangıç 4/4] BGE-Reranker modeli belleğe alınıyor...", flush=True)
         reranker.load()
-        print("[Hazır] Lokal Hibrit RAG Sunucusu istekleri bekliyor!", flush=True)
+        print("[Hazır] Lokal Hibrit RAG + PostgreSQL Sunucusu istekleri bekliyor!", flush=True)
     try:
         yield
     finally:
         vector_store.close()
+        company_db.close()
 
 
 app = FastAPI(title="Lokal Hibrit RAG Sistemi", lifespan=lifespan)
 
+# Mayın Tarlası (iframe srcdoc) ve Streamlit sayfalarından arka plan sorgu durumu
+# yoklaması (polling) yapılabilmesi için yerel CORS izni
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+_JOBS_LOCK = threading.Lock()
+_QUERY_JOBS: dict[str, dict[str, Any]] = {}
+_LATEST_JOB_ID: Optional[str] = None
+
 
 @app.exception_handler(HTTPException)
 async def http_exception_logger(request: Request, exc: HTTPException):
-    log_error(
-        source=f"FastAPI {request.method} {request.url.path}",
-        title=f"HTTP {exc.status_code} İstisnası",
-        error=str(exc.detail),
-        context={"path": request.url.path, "status_code": exc.status_code},
-    )
+    # Basit kullanıcı girdisi / 400-404 uyarılarıyla hatalar.md'yi kirletme; yalnızca >=500 sunucu hatalarını kaydet
+    if exc.status_code >= 500:
+        log_error(
+            source=f"FastAPI {request.method} {request.url.path}",
+            title=f"HTTP {exc.status_code} Sunucu İstisnası",
+            error=str(exc.detail),
+            context={"path": request.url.path, "status_code": exc.status_code},
+        )
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
 
@@ -89,6 +135,11 @@ class QueryRequest(BaseModel):
     use_query_expansion: Optional[bool] = None
     use_parent_context: bool = True
     use_agentic_rag: bool = True
+    use_tool_router: bool = True
+    use_relation_check: bool = True
+    use_memory: bool = True
+    image_base64: Optional[str] = None
+    image_filename: Optional[str] = None
 
 
 class InstructionUpdateRequest(BaseModel):
@@ -103,6 +154,11 @@ class PageRenderRequest(BaseModel):
 
 class UrlIngestRequest(BaseModel):
     url: str
+
+
+class SqlPreviewRequest(BaseModel):
+    sql: str
+    max_rows: int = 50
 
 
 def fast_split_query(question: str) -> list[str]:
@@ -177,7 +233,7 @@ def _retrieve_and_rerank_events(request: QueryRequest):
     seen_cand_keys: set[str] = set()
 
     total_sq = max(1, len(query_pairs))
-    per_query_k = 6 if len(query_pairs) == 1 else 3
+    per_query_k = 6 if len(query_pairs) == 1 else 4
     max_total_chunks = 10
 
     per_subquery_results: list[list[dict]] = []
@@ -193,11 +249,14 @@ def _retrieve_and_rerank_events(request: QueryRequest):
         cands = vector_store.hybrid_search(
             dense_vecs[idx],
             sparse_vecs[idx],
-            limit=16,
-            prefetch_limit=48,
+            limit=18,
+            prefetch_limit=54,
             source_filter=request.source_filter
         )
-        for c in cands:
+        non_stub_first = [c for c in cands if not is_stub_or_index_chunk(c)]
+        effective_cands = non_stub_first if len(non_stub_first) >= 3 else cands
+
+        for c in effective_cands:
             c_key = c.get("id") or c["text"]
             if c_key not in seen_cand_keys:
                 seen_cand_keys.add(c_key)
@@ -210,7 +269,7 @@ def _retrieve_and_rerank_events(request: QueryRequest):
             "message": f"BGE-Reranker-v2-M3 adayları puanlıyor ({idx + 1}/{total_sq})..."
         }
         # ÖNEMLİ: Reranker'a anahtar kelime yığını değil, saf ve doğal soru (clean_sq) verilir
-        sq_top = reranker.rerank(clean_sq, cands, top_k=per_query_k)
+        sq_top = reranker.rerank(clean_sq, effective_cands, top_k=per_query_k)
         per_subquery_results.append(sq_top)
 
         for item in sq_top:
@@ -350,10 +409,144 @@ def _retrieve_and_rerank_events(request: QueryRequest):
     }
 
 
+def _orchestrate_query_events(request: QueryRequest):
+    """
+    1) Sohbet geçmişi varsa önce relation_instruction.txt ile sorunun önceki turlarla
+       ilişkili olup olmadığını denetler (ilişkisizse eski geçmişi izole eder; ilişkiliyse zamirleri çözer).
+    2) Function Calling Yönlendirici ile RAG mı, PostgreSQL (Text-to-SQL) mi, yoksa İkisi Birden mi
+       çağrılacağına karar verir ve seçilen kanalları yürütür.
+    """
+    raw_history_dicts = (
+        [t.model_dump() for t in request.chat_history]
+        if request.chat_history
+        else None
+    )
+
+    if raw_history_dicts and request.use_relation_check:
+        yield {
+            "type": "progress",
+            "percent": 4,
+            "message": "🔗 Bağlı Soru Analizi (relation_instruction.txt): Önceki sorularla ilişki kontrol ediliyor...",
+        }
+        relation_info = analyze_question_relation(
+            current_question=request.question,
+            chat_history=raw_history_dicts,
+            enabled=True,
+        )
+    else:
+        relation_info = analyze_question_relation(
+            current_question=request.question,
+            chat_history=raw_history_dicts,
+            enabled=False,
+        )
+
+    effective_question = relation_info.get("standalone_question") or request.question
+    effective_history = raw_history_dicts if relation_info.get("is_related") else None
+
+    vision_info: Optional[dict] = None
+    if request.image_base64:
+        yield {
+            "type": "progress",
+            "percent": 6,
+            "message": "👁️ Vision LLM (vision_instruction.txt): Görselde okunabilir yazı olup olmadığı kontrol ediliyor...",
+        }
+        img_name = os.path.basename(request.image_filename or "eklenen_gorsel.png").strip() or "eklenen_gorsel.png"
+        img_raw = base64.b64decode(request.image_base64)
+        v_res = analyze_image_with_vision_llm(img_raw, source_hint=img_name)
+        vision_info = {"filename": img_name, **v_res}
+
+    if request.use_tool_router:
+        yield {
+            "type": "progress",
+            "percent": 7,
+            "message": "🧭 Function Calling Router: Veri kaynağı seçiliyor (RAG / PostgreSQL / İkisi)...",
+        }
+        loaded_doc_names = [d["source"] for d in vector_store.list_sources()]
+        # relation_instruction.txt zaten zamirleri çözdüyse yönlendiriciye eski PDF atıflarıyla dolu geçmişi
+        # gönderip kafa karıştırma; yalnızca çözülmüş müstakil soruya (effective_question) göre araç seçtir
+        router_history = None if relation_info.get("checked") else effective_history
+        router_info = route_question_with_tools(
+            question=effective_question,
+            loaded_documents=loaded_doc_names,
+            source_filter=request.source_filter,
+            chat_history=router_history,
+        )
+    else:
+        router_info = {
+            "route": "rag",
+            "badge": "📚 Doküman Arama (Doğrudan RAG)",
+            "use_rag": True,
+            "use_postgres": False,
+            "rag_queries": [effective_question],
+            "db_questions": [],
+            "tool_calls": [],
+            "reason": "Function Calling yönlendirici kapalı",
+        }
+
+    sql_results: list[dict] = []
+    if router_info.get("use_postgres"):
+        raw_db_qs = router_info.get("db_questions") or [effective_question]
+        seen_db_qs: list[str] = []
+        for dq in raw_db_qs:
+            dq_clean = dq.strip()
+            if dq_clean and dq_clean.lower() not in {x.lower() for x in seen_db_qs}:
+                seen_db_qs.append(dq_clean)
+
+        for idx, dq in enumerate(seen_db_qs[:2], start=1):
+            yield {
+                "type": "progress",
+                "percent": 14 + (idx * 6),
+                "message": f"🗄️ PostgreSQL Text-to-SQL sorgusu üretiliyor ve çalıştırılıyor ({idx}/{len(seen_db_qs[:2])})...",
+            }
+            sql_res = run_text_to_sql(dq, chat_history=effective_history)
+            sql_results.append(sql_res)
+
+    if router_info.get("use_rag"):
+        # relation_instruction.txt zaten zamirleri çözdüyse RAG tarafında ikinci kez eski sohbetle zamir tahmini yaptırma
+        rag_history_for_expansion = None if relation_info.get("checked") else effective_history
+        rag_target_q = effective_question
+        if router_info.get("route") == "hybrid" and router_info.get("rag_queries"):
+            focused_rag_q = " ".join(q.strip() for q in router_info["rag_queries"] if q.strip())
+            if focused_rag_q:
+                rag_target_q = focused_rag_q
+
+        rag_req = request.model_copy(
+            update={
+                "question": rag_target_q,
+                "chat_history": [ChatTurn(**t) for t in rag_history_for_expansion] if rag_history_for_expansion else None,
+            }
+        )
+
+        rag_data: dict = {}
+        for evt in _retrieve_and_rerank_events(rag_req):
+            if evt.get("type") == "progress":
+                yield evt
+            elif evt.get("type") == "result":
+                rag_data = evt["data"]
+        rag_data["history_dicts"] = effective_history
+    else:
+        rag_data = {
+            "clean_queries": [],
+            "retrieval_queries": [],
+            "sparse_tokens_count": 0,
+            "raw_candidates": [],
+            "sources": [],
+            "history_dicts": effective_history,
+            "agentic": {"enabled": False},
+        }
+
+    rag_data["effective_question"] = effective_question
+    rag_data["relation"] = relation_info
+    rag_data["router"] = router_info
+    rag_data["sql_results"] = sql_results
+    rag_data["vision"] = vision_info
+    yield {"type": "result", "data": rag_data}
+
+
 def _retrieve_and_rerank(request: QueryRequest) -> dict:
     """Senkron uç noktalar için tüm adımları çalıştırıp nihai arama sonucunu döndürür."""
     result_data: dict = {}
-    for evt in _retrieve_and_rerank_events(request):
+    for evt in _orchestrate_query_events(request):
         if evt.get("type") == "result":
             result_data = evt["data"]
     return result_data
@@ -392,6 +585,50 @@ def update_instruction(req: InstructionUpdateRequest):
     }
 
 
+@app.get("/relation-instruction")
+def get_relation_instruction():
+    """Aktif relation_instruction.txt dosyasının yolunu ve güncel içeriğini döndürür."""
+    path = get_relation_instruction_path()
+    return {
+        "path": str(path),
+        "exists": path.exists(),
+        "content": load_relation_instruction(),
+    }
+
+
+@app.put("/relation-instruction")
+def update_relation_instruction(req: InstructionUpdateRequest):
+    """relation_instruction.txt dosyasını günceller."""
+    path = save_relation_instruction(req.content)
+    return {
+        "status": "updated",
+        "path": str(path),
+        "content": load_relation_instruction(),
+    }
+
+
+@app.get("/vision-instruction")
+def get_vision_instruction():
+    """Aktif vision_instruction.txt dosyasının yolunu ve güncel içeriğini döndürür."""
+    path = get_vision_instruction_path()
+    return {
+        "path": str(path),
+        "exists": path.exists(),
+        "content": load_vision_instruction(),
+    }
+
+
+@app.put("/vision-instruction")
+def update_vision_instruction(req: InstructionUpdateRequest):
+    """vision_instruction.txt dosyasını günceller."""
+    path = save_vision_instruction(req.content)
+    return {
+        "status": "updated",
+        "path": str(path),
+        "content": load_vision_instruction(),
+    }
+
+
 @app.get("/documents")
 def list_documents():
     """Yüklü dokümanların listesini ve parça sayılarını döndürür."""
@@ -411,8 +648,9 @@ def delete_document(source: Optional[str] = Query(default=None)):
         return {"status": "deleted", "source": source}
 
     vector_store.clear_all()
-    for pdf_file in docs_dir.glob("*.pdf"):
-        pdf_file.unlink(missing_ok=True)
+    for stored_f in docs_dir.iterdir():
+        if stored_f.is_file() and stored_f.suffix.lower() in {".pdf", *IMAGE_EXTENSIONS}:
+            stored_f.unlink(missing_ok=True)
     return {"status": "cleared_all"}
 
 
@@ -446,7 +684,7 @@ def render_pdf_page(req: PageRenderRequest):
 
 
 @app.post("/upload")
-def upload_document(file: UploadFile = File(...), enable_ocr: bool = True):
+def upload_document(file: UploadFile = File(...), enable_ocr: bool = True, use_vision_llm: bool = False):
     safe_filename = os.path.basename(file.filename or "").strip()
     ext = os.path.splitext(safe_filename)[1].lower()
     if ext not in SUPPORTED_EXTENSIONS:
@@ -462,17 +700,28 @@ def upload_document(file: UploadFile = File(...), enable_ocr: bool = True):
         with open(temp_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
 
-        # Görsel sayfa önizleyici (Faz 2) için PDF dosyalarının kalıcı kopyasını sakla
-        if ext == ".pdf":
-            stored_pdf_path = get_docs_dir() / safe_filename
-            shutil.copy2(temp_path, stored_pdf_path)
+        # Görsel sayfa önizleyici için PDF ve resim dosyalarının kalıcı kopyasını sakla
+        if ext in {".pdf", *IMAGE_EXTENSIONS}:
+            stored_doc_path = get_docs_dir() / safe_filename
+            shutil.copy2(temp_path, stored_doc_path)
 
         print(f"[Upload] '{safe_filename}' ({ext}) metni çıkarılıyor...", flush=True)
-        pages = (
-            load_pdf(temp_path, enable_ocr=enable_ocr)
-            if ext == ".pdf"
-            else load_any_document(temp_path, enable_ocr=enable_ocr)
-        )
+        try:
+            pages = (
+                load_pdf(temp_path, enable_ocr=enable_ocr, use_vision_llm=use_vision_llm)
+                if ext == ".pdf"
+                else load_any_document(
+                    temp_path,
+                    enable_ocr=enable_ocr,
+                    use_vision_llm=use_vision_llm,
+                    source_hint=safe_filename,
+                )
+            )
+        except ValueError as val_err:
+            # Görselde okunabilir yazı bulunmadığında kayıtlı boş resmi de temizleyip 400 döndür
+            if ext in IMAGE_EXTENSIONS:
+                (get_docs_dir() / safe_filename).unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail=str(val_err))
         if not pages:
             raise HTTPException(status_code=400, detail="Dosya içinden okunabilir metin çıkarılamadı.")
 
@@ -569,14 +818,18 @@ def ask_question(request: QueryRequest):
         raise HTTPException(status_code=400, detail="Soru boş olamaz.")
 
     rag_data = _retrieve_and_rerank(request)
+    synth_question = rag_data.get("effective_question") or request.question
     answer = generate_answer(
-        request.question,
+        synth_question,
         rag_data["sources"],
-        chat_history=rag_data["history_dicts"]
+        chat_history=rag_data["history_dicts"],
+        sql_results=rag_data.get("sql_results"),
+        vision_result=rag_data.get("vision"),
     )
 
     return {
         "question": request.question,
+        "effective_question": synth_question,
         "sub_queries": rag_data["clean_queries"],
         "retrieval_queries": rag_data["retrieval_queries"],
         "answer": answer,
@@ -584,32 +837,36 @@ def ask_question(request: QueryRequest):
         "raw_candidates": rag_data["raw_candidates"],
         "sources": rag_data["sources"],
         "agentic": rag_data.get("agentic"),
+        "relation": rag_data.get("relation"),
+        "router": rag_data.get("router"),
+        "sql_results": rag_data.get("sql_results", []),
+        "vision": rag_data.get("vision"),
     }
 
 
 @app.post("/ask/stream")
 def ask_question_stream(request: QueryRequest):
-    """Gerçek zamanlı % ilerleme durumunu, arama/rerank verisini ve canlı Ollama yanıtını akıtır."""
+    """Gerçek zamanlı % ilerleme durumunu, yönlendirme/SQL/RAG verisini ve canlı Ollama yanıtını akıtır."""
     if not request.question.strip():
         raise HTTPException(status_code=400, detail="Soru boş olamaz.")
 
     def event_stream():
         rag_data: dict = {}
         try:
-            for step_evt in _retrieve_and_rerank_events(request):
+            for step_evt in _orchestrate_query_events(request):
                 if step_evt.get("type") == "progress":
                     yield json.dumps(step_evt, ensure_ascii=False) + "\n"
                 elif step_evt.get("type") == "result":
                     rag_data = step_evt["data"]
         except Exception as exc:
             log_error(
-                source="FastAPI /ask/stream (Retrieval)",
-                title="Arama veya Reranking Aşamasında Hata",
+                source="FastAPI /ask/stream (Orchestration)",
+                title="Yönlendirme, SQL veya Arama Aşamasında Hata",
                 error=exc,
                 context={"question": request.question, "source_filter": request.source_filter},
             )
             yield json.dumps(
-                {"type": "error", "content": f"Arama aşamasında hata oluştu ({type(exc).__name__}: {exc})"},
+                {"type": "error", "content": f"Sorgu işleme aşamasında hata oluştu ({type(exc).__name__}: {exc})"},
                 ensure_ascii=False,
             ) + "\n"
             yield json.dumps({"type": "done"}, ensure_ascii=False) + "\n"
@@ -619,28 +876,36 @@ def ask_question_stream(request: QueryRequest):
             {
                 "type": "progress",
                 "percent": 92,
-                "message": "En alakalı parçalar seçildi, Ollama yanıt üretiyor..."
+                "message": "Kanıtlar hazırlandı, Ollama yanıt üretiyor..."
             },
             ensure_ascii=False
         ) + "\n"
 
+        synth_question = rag_data.get("effective_question") or request.question
         meta_payload = {
             "type": "metadata",
             "question": request.question,
+            "effective_question": synth_question,
             "sub_queries": rag_data["clean_queries"],
             "retrieval_queries": rag_data["retrieval_queries"],
             "sparse_tokens_count": rag_data["sparse_tokens_count"],
             "raw_candidates": rag_data["raw_candidates"],
             "sources": rag_data["sources"],
             "agentic": rag_data.get("agentic"),
+            "relation": rag_data.get("relation"),
+            "router": rag_data.get("router"),
+            "sql_results": rag_data.get("sql_results", []),
+            "vision": rag_data.get("vision"),
         }
         yield json.dumps(meta_payload, ensure_ascii=False) + "\n"
 
         try:
             for token in stream_answer(
-                request.question,
+                synth_question,
                 rag_data["sources"],
-                chat_history=rag_data["history_dicts"]
+                chat_history=rag_data["history_dicts"],
+                sql_results=rag_data.get("sql_results"),
+                vision_result=rag_data.get("vision"),
             ):
                 yield json.dumps({"type": "token", "content": token}, ensure_ascii=False) + "\n"
         except Exception as exc:
@@ -662,3 +927,193 @@ def ask_question_stream(request: QueryRequest):
         yield json.dumps({"type": "done"}, ensure_ascii=False) + "\n"
 
     return StreamingResponse(event_stream(), media_type="application/x-ndjson; charset=utf-8")
+
+
+def _run_background_query_job(job_id: str, request: QueryRequest) -> None:
+    """
+    Kullanıcı Streamlit'te Mayın Tarlası veya Veritabanı sayfasına geçse bile
+    kesilmeden arka planda çalışan asenkron sorgu işçisi.
+    """
+    rag_data: dict[str, Any] = {}
+    try:
+        for step_evt in _orchestrate_query_events(request):
+            if step_evt.get("type") == "progress":
+                with _JOBS_LOCK:
+                    job = _QUERY_JOBS.get(job_id)
+                    if job is not None:
+                        job["percent"] = int(step_evt.get("percent", job["percent"]))
+                        job["message"] = str(step_evt.get("message", job["message"]))
+            elif step_evt.get("type") == "result":
+                rag_data = step_evt["data"]
+
+        synth_question = rag_data.get("effective_question") or request.question
+        meta_payload = {
+            "question": request.question,
+            "effective_question": synth_question,
+            "sub_queries": rag_data.get("clean_queries", []),
+            "retrieval_queries": rag_data.get("retrieval_queries", []),
+            "sparse_tokens_count": rag_data.get("sparse_tokens_count", 0),
+            "raw_candidates": rag_data.get("raw_candidates", []),
+            "sources": rag_data.get("sources", []),
+            "agentic": rag_data.get("agentic"),
+            "relation": rag_data.get("relation"),
+            "router": rag_data.get("router"),
+            "sql_results": rag_data.get("sql_results", []),
+            "vision": rag_data.get("vision"),
+        }
+
+        with _JOBS_LOCK:
+            job = _QUERY_JOBS.get(job_id)
+            if job is not None:
+                job["metadata"] = meta_payload
+                job["percent"] = 94
+                job["message"] = "Kanıtlar hazırlandı, Ollama yanıtı oluşturuyor..."
+
+        tokens_buf: list[str] = []
+        tok_count = 0
+        for token in stream_answer(
+            synth_question,
+            rag_data.get("sources", []),
+            chat_history=rag_data.get("history_dicts"),
+            sql_results=rag_data.get("sql_results"),
+            vision_result=rag_data.get("vision"),
+        ):
+            tokens_buf.append(token)
+            tok_count += 1
+            partial = "".join(tokens_buf)
+            with _JOBS_LOCK:
+                job = _QUERY_JOBS.get(job_id)
+                if job is not None:
+                    job["answer"] = partial
+                    if tok_count in (12, 35, 75, 120):
+                        job["percent"] = min(99, 94 + (tok_count // 25) + 1)
+                        job["message"] = "Ollama yanıtı yazıyor..."
+
+        final_ans = "".join(tokens_buf)
+        with _JOBS_LOCK:
+            job = _QUERY_JOBS.get(job_id)
+            if job is not None:
+                job["answer"] = final_ans
+                if job["metadata"] is not None:
+                    job["metadata"]["answer"] = final_ans
+                job["percent"] = 100
+                job["message"] = "Sorgulama ve yanıt üretimi tamamlandı!"
+                job["status"] = "done"
+                job["finished_at"] = time.time()
+    except Exception as exc:
+        log_error(
+            source="FastAPI /ask/async (Background Worker)",
+            title="Arka Plan Sorgu İşçisi Hatası",
+            error=exc,
+            context={"job_id": job_id, "question": request.question},
+        )
+        with _JOBS_LOCK:
+            job = _QUERY_JOBS.get(job_id)
+            if job is not None:
+                job["status"] = "error"
+                job["error"] = f"{type(exc).__name__}: {exc}"
+                job["message"] = f"Hata oluştu: {exc}"
+                job["finished_at"] = time.time()
+
+
+@app.post("/ask/async")
+def ask_question_async(request: QueryRequest):
+    """
+    Sorguyu arka planda başlatır ve hemen job_id döndürür.
+    Böylece kullanıcı Mayın Tarlası veya Veritabanı sekmesine geçse bile işlem kesilmez.
+    """
+    global _LATEST_JOB_ID
+    if not request.question.strip():
+        raise HTTPException(status_code=400, detail="Soru boş olamaz.")
+
+    job_id = uuid.uuid4().hex[:12]
+    job_entry: dict[str, Any] = {
+        "job_id": job_id,
+        "status": "running",
+        "percent": 3,
+        "message": "Sorgu arka planda başlatıldı...",
+        "question": request.question.strip(),
+        "use_memory": request.use_memory,
+        "answer": "",
+        "metadata": None,
+        "error": None,
+        "notified": False,
+        "created_at": time.time(),
+        "finished_at": None,
+    }
+    with _JOBS_LOCK:
+        # Bellek şişmesini önlemek için en fazla son 15 işi tut
+        if len(_QUERY_JOBS) >= 15:
+            oldest_key = min(_QUERY_JOBS.keys(), key=lambda k: _QUERY_JOBS[k]["created_at"])
+            if _QUERY_JOBS[oldest_key]["status"] != "running":
+                _QUERY_JOBS.pop(oldest_key, None)
+        _QUERY_JOBS[job_id] = job_entry
+        _LATEST_JOB_ID = job_id
+
+    worker = threading.Thread(target=_run_background_query_job, args=(job_id, request), daemon=True)
+    worker.start()
+    return {"job_id": job_id, "status": "running"}
+
+
+@app.get("/ask/jobs/latest")
+def get_latest_query_job():
+    """En son başlatılan arka plan sorgusunun canlı durumunu döndürür."""
+    with _JOBS_LOCK:
+        if not _LATEST_JOB_ID or _LATEST_JOB_ID not in _QUERY_JOBS:
+            return {"job_id": None, "status": "idle"}
+        return dict(_QUERY_JOBS[_LATEST_JOB_ID])
+
+
+@app.get("/ask/job/{job_id}")
+def get_query_job_status(job_id: str):
+    """Belirli bir arka plan sorgusunun canlı ilerleme, kısmi yanıt ve sonuç verisini döndürür."""
+    with _JOBS_LOCK:
+        job = _QUERY_JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Sorgu işi bulunamadı: {job_id}")
+        return dict(job)
+
+
+@app.post("/ask/job/{job_id}/ack")
+def acknowledge_query_job(job_id: str):
+    """Bildirim gösterildikten sonra tekrar bildirim çalmaması için işi 'notified=True' işaretler."""
+    with _JOBS_LOCK:
+        job = _QUERY_JOBS.get(job_id)
+        if job is not None:
+            job["notified"] = True
+            return {"status": "acked", "job_id": job_id}
+    return {"status": "not_found", "job_id": job_id}
+
+
+@app.get("/db/status")
+def get_company_db_status():
+    """PostgreSQL kurumsal veri setinin canlı özet istatistiklerini döndürür."""
+    stats = company_db.ensure_initialized_and_seeded()
+    return {"status": "ready", "stats": stats, "schema_summary": company_db.get_schema_prompt()}
+
+
+@app.get("/db/schema-details")
+def get_company_db_schema_details():
+    """Tüm PostgreSQL tablolarının PK/FK kısıtlarını, sütun yapılarını ve SQL View'larını döndürür."""
+    stats = company_db.ensure_initialized_and_seeded()
+    details = company_db.get_detailed_schema_metadata()
+    return {"status": "ready", "stats": stats, **details}
+
+
+@app.post("/db/seed")
+def reseed_company_db(reset: bool = True):
+    """Kurumsal PostgreSQL veri setini sıfırdan oluşturur / yeniler."""
+    stats = company_db.ensure_initialized_and_seeded(force_reseed=reset)
+    return {"status": "seeded", "stats": stats}
+
+
+@app.post("/db/readonly-query")
+def run_readonly_company_query(req: SqlPreviewRequest):
+    """Doğrulanmış salt-okunur SELECT sorgusunu PostgreSQL üzerinde çalıştırır."""
+    try:
+        safe_limit = max(1, min(int(req.max_rows), 200))
+        return company_db.execute_readonly_query(req.sql, max_rows=safe_limit)
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as db_err:
+        raise HTTPException(status_code=422, detail=f"PostgreSQL sorgu hatası: {db_err}")

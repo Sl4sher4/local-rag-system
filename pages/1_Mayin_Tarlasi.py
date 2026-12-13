@@ -57,6 +57,41 @@ MINESWEEPER_HTML = """
     padding: 12px; overflow: auto; max-width: 100%;
     box-shadow: 0 8px 26px rgba(0,0,0,0.4);
   }
+  .job-monitor {
+    display: none; width: 100%; max-width: 780px; margin-bottom: 14px;
+    background: #172033; border: 1px solid #3b82f6; border-radius: 12px;
+    padding: 12px 16px; box-shadow: 0 6px 20px rgba(37, 99, 235, 0.25);
+    transition: all 0.25s ease;
+  }
+  .job-monitor.done {
+    background: #0f291e; border-color: #22c55e;
+    box-shadow: 0 0 24px rgba(34, 197, 94, 0.35);
+    animation: pulseDone 1.4s ease-in-out 2;
+  }
+  .job-monitor.error {
+    background: #2c1519; border-color: #ef4444;
+  }
+  @keyframes pulseDone {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.015); }
+  }
+  .job-top {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    font-size: 14px; font-weight: 700; margin-bottom: 8px;
+  }
+  .job-bar-bg {
+    width: 100%; height: 9px; background: #0d1320; border-radius: 99px; overflow: hidden;
+  }
+  .job-bar-fill {
+    height: 100%; width: 5%; background: linear-gradient(90deg, #3b82f6, #38bdf8);
+    border-radius: 99px; transition: width 0.4s ease;
+  }
+  .job-monitor.done .job-bar-fill {
+    background: linear-gradient(90deg, #16a34a, #4ade80); width: 100% !important;
+  }
+  .job-sub {
+    margin-top: 7px; font-size: 12.5px; color: #94a3b8; line-height: 1.4;
+  }
   .board {
     display: grid; gap: 3px; margin: 0 auto;
   }
@@ -80,6 +115,15 @@ MINESWEEPER_HTML = """
 </style>
 </head>
 <body>
+  <div id="bgJobCard" class="job-monitor">
+    <div class="job-top">
+      <span id="bgJobTitle">⏳ Arka Plan Sorgusu Çalışıyor...</span>
+      <span id="bgJobPct">%0</span>
+    </div>
+    <div class="job-bar-bg"><div id="bgJobFill" class="job-bar-fill"></div></div>
+    <div id="bgJobSub" class="job-sub"></div>
+  </div>
+
   <div class="toolbar">
     <select id="difficulty" onchange="initGame()">
       <option value="easy">🟢 Kolay (9×9 — 10 Mayın)</option>
@@ -88,6 +132,7 @@ MINESWEEPER_HTML = """
     </select>
     <button class="primary" onclick="initGame()">🔄 Yeni Oyun</button>
     <button id="flagBtn" onclick="toggleFlagMode()">🚩 Bayrak Modu: Kapalı</button>
+    <button id="notifBtn" onclick="requestDesktopNotif()" style="display:none;">🔔 Bildirim İzni Ver</button>
     <div class="stat">💣 <span id="minesLeft">40</span></div>
     <div class="stat">⏱️ <span id="timer">0</span> sn</div>
     <div class="stat">🏆 En İyi: <span id="bestTime">-</span></div>
@@ -317,9 +362,105 @@ function endGame(won) {
 }
 
 initGame();
+
+// --- OYUNU SIFIRLAMADAN ARKA PLAN SORGUSUNU İZLEYEN CANLI BİLDİRİM MOTORU ---
+const API_BASE = 'http://127.0.0.1:8000';
+let alertedJobIds = new Set();
+
+if ('Notification' in window && Notification.permission === 'default') {
+  document.getElementById('notifBtn').style.display = 'inline-block';
+}
+
+function requestDesktopNotif() {
+  if (!('Notification' in window)) return;
+  Notification.requestPermission().then(perm => {
+    if (perm !== 'default') {
+      document.getElementById('notifBtn').style.display = 'none';
+    }
+  });
+}
+
+function playSuccessChime() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    [523.25, 659.25, 783.99, 1046.5].forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.16, ctx.currentTime + idx * 0.11);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + idx * 0.11 + 0.38);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + idx * 0.11);
+      osc.stop(ctx.currentTime + idx * 0.11 + 0.40);
+    });
+  } catch (e) {}
+}
+
+async function pollBackgroundQuery() {
+  try {
+    const res = await fetch(API_BASE + '/ask/jobs/latest', { cache: 'no-store' });
+    if (!res.ok) return;
+    const job = await res.json();
+    const card = document.getElementById('bgJobCard');
+    if (!job || !job.job_id || job.status === 'idle') {
+      return;
+    }
+
+    const titleEl = document.getElementById('bgJobTitle');
+    const pctEl = document.getElementById('bgJobPct');
+    const fillEl = document.getElementById('bgJobFill');
+    const subEl = document.getElementById('bgJobSub');
+
+    if (job.status === 'running') {
+      card.style.display = 'block';
+      card.className = 'job-monitor';
+      const pct = Math.max(3, Math.min(99, job.percent || 5));
+      titleEl.textContent = '⏳ Arka Planda Sorgunuz Çalışıyor: ' + (job.message || 'İşleniyor...');
+      pctEl.textContent = '%' + pct;
+      fillEl.style.width = pct + '%';
+      const qPreview = (job.question || '').slice(0, 110);
+      subEl.textContent = 'Soru: ' + qPreview + ((job.question || '').length > 110 ? '...' : '');
+    } else if (job.status === 'done') {
+      if (!job.notified || !alertedJobIds.has(job.job_id)) {
+        card.style.display = 'block';
+        card.className = 'job-monitor done';
+        titleEl.textContent = '🎉🔔 SORGUNUZ TAMAMLANDI! Yanıtınız Hazır.';
+        pctEl.textContent = '%100';
+        fillEl.style.width = '100%';
+        const ansPreview = (job.answer || '').replace(/\\s+/g, ' ').slice(0, 165);
+        subEl.innerHTML = '<strong>Özet:</strong> ' + ansPreview +
+          '... <br/>👉 Sol üstteki <strong>"⬅️ RAG Boru Hattı Ana Sayfasına Dön"</strong> bağlantısına tıkladığınızda tam yanıt ve tablolar otomatik açılır!';
+      }
+      if (!job.notified && !alertedJobIds.has(job.job_id)) {
+        alertedJobIds.add(job.job_id);
+        playSuccessChime();
+        if ('Notification' in window && Notification.permission === 'granted') {
+          new Notification('✅ RAG & PostgreSQL Sorgunuz Tamamlandı!', {
+            body: (job.answer || 'Yanıtınız hazır, ana sekmeye dönebilirsiniz.').slice(0, 140)
+          });
+        }
+        fetch(API_BASE + '/ask/job/' + job.job_id + '/ack', { method: 'POST' }).catch(() => {});
+      }
+    } else if (job.status === 'error' && !job.notified) {
+      card.style.display = 'block';
+      card.className = 'job-monitor error';
+      titleEl.textContent = '⚠️ Arka Plan Sorgusunda Hata Oluştu';
+      pctEl.textContent = 'Hata';
+      subEl.textContent = job.error || 'Bilinmeyen hata';
+      fetch(API_BASE + '/ask/job/' + job.job_id + '/ack', { method: 'POST' }).catch(() => {});
+    }
+  } catch (e) {}
+}
+
+pollBackgroundQuery();
+setInterval(pollBackgroundQuery, 1500);
 </script>
 </body>
 </html>
 """
 
-components.html(MINESWEEPER_HTML, height=700, scrolling=True)
+components.html(MINESWEEPER_HTML, height=760, scrolling=True)

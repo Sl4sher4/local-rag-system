@@ -13,8 +13,10 @@ from bs4 import BeautifulSoup, Tag
 from lxml import etree
 
 from app.ingestion.loader import load_pdf
+from app.ingestion.vision_llm import analyze_image_with_vision_llm
 
-SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".pptx", ".xlsx", ".csv", ".md", ".txt"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".pptx", ".xlsx", ".csv", ".md", ".txt", *IMAGE_EXTENSIONS}
 
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -280,11 +282,44 @@ def load_text_or_markdown(file_path: str) -> list[dict]:
     return _paginate_markdown_blocks(blocks, target_chars=2600)
 
 
-def load_any_document(file_path: str, enable_ocr: Optional[bool] = None) -> list[dict]:
+def load_image(file_path: str, source_hint: str = "") -> list[dict]:
+    """
+    Görsel dosyalarını (.jpg, .jpeg, .png, .webp) Vision LLM (qwen3-vl:4b) ve vision_instruction.txt ile okur.
+    Önce içinde okunabilir yazı olup olmadığını kontrol eder; varsa Markdown metni olarak döndürür,
+    okunabilir yazı yoksa kullanıcıya açık bilgi mesajıyla ValueError fırlatır.
+    """
+    hint = source_hint or Path(file_path).name
+    vision_res = analyze_image_with_vision_llm(file_path, source_hint=hint)
+    extracted = (vision_res.get("extracted_markdown") or "").strip()
+    if not vision_res.get("has_readable_text") or not extracted:
+        summary = vision_res.get("visual_summary") or "Görselde okunabilir bir yazı tespit edilemedi."
+        raise ValueError(
+            f"Görsel incelendi ({vision_res.get('model', 'Vision LLM')}): İçinde okunabilir bir yazı, el yazısı not veya tablo bulunamadı. ({summary})"
+        )
+    return [
+        {
+            "page": 1,
+            "text": extracted,
+            "ocr": True,
+            "vision_llm": True,
+            "content_type": vision_res.get("content_type", "text"),
+            "visual_summary": vision_res.get("visual_summary", ""),
+        }
+    ]
+
+
+def load_any_document(
+    file_path: str,
+    enable_ocr: Optional[bool] = None,
+    use_vision_llm: bool = False,
+    source_hint: str = "",
+) -> list[dict]:
     """Dosya uzantısına göre uygun okuyucuyu seçip standart [{page, text, ocr}] listesi döndürür."""
     ext = Path(file_path).suffix.lower()
     if ext == ".pdf":
-        return load_pdf(file_path, enable_ocr=enable_ocr)
+        return load_pdf(file_path, enable_ocr=enable_ocr, use_vision_llm=use_vision_llm)
+    if ext in IMAGE_EXTENSIONS:
+        return load_image(file_path, source_hint=source_hint)
     if ext == ".docx":
         return load_docx(file_path)
     if ext == ".pptx":

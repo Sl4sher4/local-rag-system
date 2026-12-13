@@ -1,9 +1,16 @@
+import base64
 import json
 import re
 from typing import Optional
+import pandas as pd
 import streamlit as st
 import requests
 from app.core.error_logger import log_error, read_error_log
+from app.ui_notifier import (
+    apply_completed_job_to_session,
+    play_chime_html,
+    sync_latest_job_into_session,
+)
 
 API_URL = "http://127.0.0.1:8000"
 PREVIEW_PAGE_LIMIT = 25
@@ -18,6 +25,8 @@ if "rendered_pages" not in st.session_state:
     st.session_state["rendered_pages"] = {}
 if "active_citation_preview" not in st.session_state:
     st.session_state["active_citation_preview"] = None
+
+sync_latest_job_into_session(API_URL)
 
 
 def request_highlighted_page(source: str, page: int | str, highlight_text: str) -> dict:
@@ -42,8 +51,11 @@ def request_highlighted_page(source: str, page: int | str, highlight_text: str) 
 
 
 def extract_answer_citations(answer_text: str) -> list[tuple[str, str]]:
-    """Yanıt içindeki [dosya.pdf, Sayfa 36] veya [dosya.pdf, Sayfa 12-14] atıflarını ayıklar."""
-    pattern = re.compile(r"\[([^\[\],;]+?\.pdf)\s*,\s*Sayfa\s*([0-9]+(?:\s*[-,]\s*[0-9]+)*)\]", flags=re.IGNORECASE)
+    """Yanıt içindeki [dosya.pdf, Sayfa 36] veya [notlar.jpg, Sayfa 1] atıflarını ayıklar."""
+    pattern = re.compile(
+        r"\[([^\[\],;]+?\.(?:pdf|jpg|jpeg|png|webp))\s*,\s*Sayfa\s*([0-9]+(?:\s*[-,]\s*[0-9]+)*)\]",
+        flags=re.IGNORECASE,
+    )
     seen: set[tuple[str, str]] = set()
     citations: list[tuple[str, str]] = []
     for match in pattern.finditer(answer_text or ""):
@@ -66,9 +78,9 @@ def fetch_documents() -> tuple[list[dict], bool]:
     return [], False
 
 
-def fetch_instruction() -> Optional[dict]:
+def fetch_instruction(endpoint: str = "/instruction") -> Optional[dict]:
     try:
-        res = requests.get(f"{API_URL}/instruction", timeout=5)
+        res = requests.get(f"{API_URL}{endpoint}", timeout=5)
         if res.status_code == 200:
             return res.json()
     except requests.RequestException:
@@ -123,6 +135,12 @@ with st.sidebar:
         value=True,
         help="Önceki sorulardaki zamirleri ('peki bunun kapsamı nedir?', 'ikinci maddeyi açıkla' vb.) otomatik çözer."
     )
+    use_relation_check = st.toggle(
+        "🔗 Bağlı Soru Analizi (relation_instruction.txt)",
+        value=True,
+        disabled=not use_memory,
+        help="Yeni soru geldiğinde ayrı relation_instruction.txt talimatını çalıştırır: Önceki soruyla ilişkiliyse zamirleri çözer, bağımsız yeni bir konuysa eski sohbetin yeni aramayı kirletmesini önler."
+    )
     use_parent_ctx = st.toggle(
         "🧩 Parent-Child / Komşu Bağlam (Small-to-Big)",
         value=True,
@@ -133,6 +151,11 @@ with st.sidebar:
         value=True,
         help="İlk aramada kanıt skoru zayıfsa veya sadece İndeks/İçindekiler sayfası geldiyse kendi kendine alternatif kurtarma sorguları üretip 2. tur arama yapar."
     )
+    use_tool_router = st.toggle(
+        "🧭 Function Calling Router & Text-to-SQL",
+        value=True,
+        help="Soruya ezbere yanıt vermek yerine önce Function Calling ile karar verir: RAG Dokümanları mı, PostgreSQL Şirket Veritabanı (Text-to-SQL) mı, yoksa İkisi Birden mi?"
+    )
     turns_count = len(st.session_state["chat_history"]) // 2
     st.caption(f"Aktif Sohbet Geçmişi: **{turns_count}** tur")
     if st.button("🔄 Sohbet Hafızasını Sıfırla", use_container_width=True, key="sidebar_reset_mem"):
@@ -142,12 +165,28 @@ with st.sidebar:
 
     st.divider()
     with st.expander("📜 Sistem Talimatı (instruction.txt)", expanded=False):
-        inst_data = fetch_instruction() if api_online else None
+        inst_data = fetch_instruction("/instruction") if api_online else None
         if inst_data:
             st.caption(f"Aktif Dosya: `instruction.txt` ({len(inst_data['content'])} karakter)")
             st.code(inst_data["content"], language="markdown")
         else:
             st.caption("Sunucu çevrimiçi olduğunda `instruction.txt` içeriği burada görüntülenir.")
+
+    with st.expander("🔗 Bağlı Soru Talimatı (relation_instruction.txt)", expanded=False):
+        rel_inst_data = fetch_instruction("/relation-instruction") if api_online else None
+        if rel_inst_data:
+            st.caption(f"Aktif Dosya: `relation_instruction.txt` ({len(rel_inst_data['content'])} karakter)")
+            st.code(rel_inst_data["content"], language="markdown")
+        else:
+            st.caption("Sunucu çevrimiçi olduğunda `relation_instruction.txt` içeriği burada görüntülenir.")
+
+    with st.expander("👁️ Görsel Okuma Talimatı (vision_instruction.txt)", expanded=False):
+        vis_inst_data = fetch_instruction("/vision-instruction") if api_online else None
+        if vis_inst_data:
+            st.caption(f"Aktif Dosya: `vision_instruction.txt` ({len(vis_inst_data['content'])} karakter)")
+            st.code(vis_inst_data["content"], language="markdown")
+        else:
+            st.caption("Sunucu çevrimiçi olduğunda `vision_instruction.txt` içeriği burada görüntülenir.")
 
     with st.expander("📋 Hata Günlüğü (hatalar.md)", expanded=False):
         err_log_text = read_error_log()
@@ -157,33 +196,37 @@ with st.sidebar:
         else:
             st.caption("Henüz hata kaydı bulunmuyor.")
 
+    st.divider()
+    st.page_link("pages/2_Sirket_Veritabani.py", label="Şirket Veritabanı (Tablo & PK/FK)", icon="🗄️")
+    st.page_link("pages/1_Mayin_Tarlasi.py", label="Mayın Tarlası (Mola Sayfası)", icon="💣")
+
 tab1, tab2 = st.tabs(["📄 1. Çoklu Doküman & URL Yükleme (Ingestion)", "🧠 2. Arama, Rerank & Cevap (Retrieval)"])
 
 # --- SEKME 1: INGESTION INSPECTOR ---
 with tab1:
-    st.subheader("Çoklu Format (PDF, Word, PPTX, Excel, CSV, MD, TXT) & Web URL Yükleyici")
+    st.subheader("Çoklu Format (PDF, Word, PPTX, Excel, CSV, MD, TXT), Görsel/El Yazısı (.JPG/.PNG) & Web URL Yükleyici")
     up_col1, up_col2 = st.columns([3, 2])
 
     with up_col1:
         uploaded_file = st.file_uploader(
-            "Analiz edilecek dosyayı seç",
-            type=["pdf", "docx", "pptx", "xlsx", "csv", "md", "txt"],
+            "Analiz edilecek belgeyi veya el yazısı/tablo görselini seç",
+            type=["pdf", "docx", "pptx", "xlsx", "csv", "md", "txt", "jpg", "jpeg", "png", "webp"],
         )
-        enable_ocr = st.checkbox(
-            "🔍 PDF Taranmış / Resim Sayfalarda Otomatik Lokal OCR Kullan (RapidOCR)",
+        use_vision_llm = st.checkbox(
+            "👁️ Görsellerde ve Taranmış/El Yazısı PDF Sayfalarında Vision LLM (qwen3-vl:4b-instruct — RTX 4060) Kullan",
             value=True,
-            help="Metin katmanı olmayan fotoğraf/tarama PDF sayfalarını otomatik tespit edip lokal ONNX OCR ile metne çevirir.",
+            help="Görselde önce okunabilir yazı olup olmadığını (vision_instruction.txt) denetler; el yazısı defter notlarını, tabloları ve taranmış sayfaları qwen3-vl:4b-instruct Vision LLM ile okur.",
         )
 
         if uploaded_file is not None:
             if st.button("📥 Dosyayı İşle ve Veritabanına Kaydet", type="primary"):
-                with st.spinner(f"`{uploaded_file.name}` okunuyor, BGE-M3 vektörleri üretiliyor ve Qdrant'a yazılıyor..."):
+                with st.spinner(f"`{uploaded_file.name}` Vision LLM / ayrıştırıcı ile okunuyor, BGE-M3 vektörleri üretiliyor..."):
                     try:
                         mime = uploaded_file.type or "application/octet-stream"
                         files = {"file": (uploaded_file.name, uploaded_file.getvalue(), mime)}
                         res = requests.post(
                             f"{API_URL}/upload",
-                            params={"enable_ocr": enable_ocr},
+                            params={"enable_ocr": True, "use_vision_llm": use_vision_llm},
                             files=files,
                             timeout=(10, 3600),
                         )
@@ -328,12 +371,18 @@ with tab1:
 
 # --- SEKME 2: RETRIEVAL & GENERATION INSPECTOR ---
 with tab2:
-    st.subheader("Hibrit Arama (Qdrant RRF) vs. BGE-Reranker-v2-M3 Kıyaslaması")
+    st.subheader("🧭 Function Calling Router (RAG + PostgreSQL Text-to-SQL) & Reranker İzleyici")
 
     with st.form("rag_search_form", clear_on_submit=False):
         question = st.text_input(
-            "Dokümanlara sorunuzu yazın (Enter veya butona basın):",
-            placeholder="Örn: Bu dokümanın temel konusu ve öne çıkan başlıkları nelerdir?"
+            "Dokümanlara, Görsellere ve/veya Şirket PostgreSQL Veritabanına sorunuzu yazın:",
+            placeholder="Örn: 2026'da en çok net kâr getiren 3 satışçımız kimdir? (veya doküman + görsel + DB hibrit soru)"
+        )
+        attached_query_image = st.file_uploader(
+            "🖼️ Soruya Doğrudan Resim / El Yazısı Fotoğrafı Ekle (Opsiyonel — qwen3-vl:4b-instruct Vision LLM):",
+            type=["jpg", "jpeg", "png", "webp"],
+            key="query_inline_image",
+            help="Eklenen görselde önce okunabilir yazı olup olmadığı kontrol edilir; yazı varsa cevaba işlenir, yoksa okunabilir yazı bulunmadığı bildirilir.",
         )
         btn_col1, btn_col2 = st.columns([3, 1])
         with btn_col1:
@@ -355,6 +404,12 @@ with tab2:
         elif not api_online:
             st.error("FastAPI sunucusuna (`127.0.0.1:8000`) ulaşılamıyor. Lütfen arka plan sunucusunu kontrol edin.")
         else:
+            img_b64 = None
+            img_fname = None
+            if attached_query_image is not None:
+                img_b64 = base64.b64encode(attached_query_image.getvalue()).decode("ascii")
+                img_fname = attached_query_image.name
+
             payload = {
                 "question": question.strip(),
                 "source_filter": selected_source,
@@ -362,92 +417,87 @@ with tab2:
                 "use_query_expansion": use_expansion,
                 "use_parent_context": use_parent_ctx,
                 "use_agentic_rag": use_agentic,
+                "use_tool_router": use_tool_router,
+                "use_relation_check": use_relation_check and use_memory,
+                "use_memory": use_memory,
+                "image_base64": img_b64,
+                "image_filename": img_fname,
             }
 
-            progress_slot = st.empty()
-            progress_bar = progress_slot.progress(3, text="⏳ %3 — Sunucuya bağlanılıyor ve sorgu başlatılıyor...")
-
             try:
-                with requests.post(f"{API_URL}/ask/stream", json=payload, stream=True, timeout=(10, 300)) as res:
-                    if res.status_code == 404:
-                        progress_bar.progress(35, text="⏳ %35 — Arama, Reranking ve Ollama yanıtı hazırlanıyor...")
+                async_res = requests.post(f"{API_URL}/ask/async", json=payload, timeout=15)
+                if async_res.status_code == 200:
+                    job_data = async_res.json()
+                    st.session_state["active_job_id"] = job_data["job_id"]
+                    st.session_state.pop("ask_data", None)
+                elif async_res.status_code == 404:
+                    # Eski sunucu sürümü açıksa senkron /ask uç noktasına yedeklen
+                    with st.spinner("Sorgu işleniyor..."):
                         fallback_res = requests.post(f"{API_URL}/ask", json=payload, timeout=(10, 300))
                         if fallback_res.status_code == 200:
-                            progress_bar.progress(100, text="✅ %100 — Tamamlandı!")
                             ans_json = fallback_res.json()
                             st.session_state["ask_data"] = ans_json
                             if use_memory and ans_json.get("answer"):
                                 st.session_state["chat_history"].append({"role": "user", "content": question.strip()})
                                 st.session_state["chat_history"].append({"role": "assistant", "content": ans_json["answer"]})
                         else:
-                            progress_slot.empty()
                             st.error(f"Sunucu Hatası ({fallback_res.status_code}): {fallback_res.text}")
-                    elif res.status_code != 200:
-                        progress_slot.empty()
-                        st.error(f"Sunucu Hatası ({res.status_code}): {res.text}")
-                    else:
-                        raw_lines = res.iter_lines(decode_unicode=False)
-                        meta_info = None
-
-                        for first_bytes in raw_lines:
-                            if not first_bytes:
-                                continue
-                            evt = json.loads(first_bytes.decode("utf-8"))
-                            evt_type = evt.get("type")
-                            if evt_type == "progress":
-                                pct = int(evt.get("percent", 10))
-                                msg = evt.get("message", "İşleniyor...")
-                                progress_bar.progress(pct, text=f"⏳ %{pct} — {msg}")
-                            elif evt_type == "metadata":
-                                meta_info = evt
-                                progress_bar.progress(95, text="✍️ %95 — Ollama yanıtı canlı oluşturuyor...")
-                                break
-
-                        st.markdown("### 🤖 Adım 4: Ollama Nihai Yanıtı (Canlı Akış)")
-                        answer_box = st.container(border=True)
-                        stream_error: list[str] = []
-                        token_counter = [0]
-
-                        def token_generator():
-                            for line_bytes in raw_lines:
-                                if not line_bytes:
-                                    continue
-                                event = json.loads(line_bytes.decode("utf-8"))
-                                evt_type = event.get("type")
-                                if evt_type == "token":
-                                    token_counter[0] += 1
-                                    if token_counter[0] in (15, 45, 90):
-                                        live_pct = min(99, 95 + (token_counter[0] // 25) + 1)
-                                        progress_bar.progress(live_pct, text=f"✍️ %{live_pct} — Ollama yanıtı yazıyor...")
-                                    yield event.get("content", "")
-                                elif evt_type == "error":
-                                    stream_error.append(event.get("content", "Bilinmeyen hata"))
-
-                        with answer_box:
-                            full_answer = st.write_stream(token_generator())
-                            if stream_error:
-                                progress_slot.empty()
-                                st.error(stream_error[0])
-                            else:
-                                progress_bar.progress(100, text="✅ %100 — Sorgulama ve yanıt üretimi tamamlandı!")
-
-                        if meta_info is not None:
-                            meta_info["answer"] = full_answer or (stream_error[0] if stream_error else "")
-                            st.session_state["ask_data"] = meta_info
-                            st.session_state["_streamed_this_turn"] = True
-
-                        if use_memory and full_answer and not stream_error:
-                            st.session_state["chat_history"].append({"role": "user", "content": question.strip()})
-                            st.session_state["chat_history"].append({"role": "assistant", "content": full_answer})
+                else:
+                    st.error(f"Sunucu Hatası ({async_res.status_code}): {async_res.text}")
             except Exception as exc:
-                progress_slot.empty()
                 log_error(
-                    source="Streamlit UI (/ask)",
-                    title="Sorgulama Sırasında İstemci/Bağlantı Hatası",
+                    source="Streamlit UI (/ask/async)",
+                    title="Arka Plan Sorgusu Başlatma Hatası",
                     error=exc,
                     context={"question": question.strip()},
                 )
-                st.error(f"Arama sırasında hata oluştu: {exc}")
+                st.error(f"Arama başlatılırken hata oluştu: {exc}")
+
+    if st.session_state.get("active_job_id"):
+        @st.fragment(run_every=1.2)
+        def _active_query_live_panel():
+            j_id = st.session_state.get("active_job_id")
+            if not j_id:
+                return
+            try:
+                j_res = requests.get(f"{API_URL}/ask/job/{j_id}", timeout=5)
+                if j_res.status_code != 200:
+                    st.session_state["active_job_id"] = None
+                    return
+                job = j_res.json()
+            except requests.RequestException:
+                st.warning("Sunucudan canlı durum alınamıyor, yeniden deneniyor...")
+                return
+
+            status = job.get("status")
+            pct = max(3, min(100, int(job.get("percent", 5))))
+            msg = job.get("message", "İşleniyor...")
+
+            if status == "running":
+                p_col1, p_col2 = st.columns([3, 1])
+                with p_col1:
+                    st.progress(pct, text=f"⏳ %{pct} — {msg}")
+                with p_col2:
+                    if st.button("💣 Mayın Tarlası'na Geç", use_container_width=True, help="Sorgu arka planda kesilmeden devam eder ve bittiğinde sesli + görsel bildirim verir!"):
+                        st.switch_page("pages/1_Mayin_Tarlasi.py")
+
+                partial_ans = job.get("answer", "")
+                if partial_ans:
+                    st.markdown("### 🤖 Adım 4: Ollama Nihai Yanıtı (Canlı Akış)")
+                    with st.container(border=True):
+                        st.markdown(partial_ans + " ▌")
+            elif status == "done":
+                was_unnotified = not job.get("notified", False)
+                apply_completed_job_to_session(API_URL, job)
+                if was_unnotified:
+                    st.toast("✅ Sorgulama tamamlandı!", icon="🔔")
+                    play_chime_html()
+                st.rerun()
+            elif status == "error":
+                st.session_state["active_job_id"] = None
+                st.error(f"Arka plan sorgu hatası: {job.get('error')}")
+
+        _active_query_live_panel()
 
     if "ask_data" in st.session_state:
         ans_data = st.session_state["ask_data"]
@@ -510,6 +560,83 @@ with tab2:
 
         st.caption(f"Sorgudan çıkarılan Sparse (Kelime) Token Sayısı: **{ans_data.get('sparse_tokens_count', 0)}**")
 
+        rel_data = ans_data.get("relation") or {}
+        if rel_data.get("checked"):
+            with st.container(border=True):
+                if rel_data.get("is_related"):
+                    st.markdown(
+                        "**🔗 Adım 0 (Bağlı Soru Analizi — `relation_instruction.txt`):** "
+                        "`Önceki Soruyla İLİŞKİLİ (Takip Sorusu)`"
+                    )
+                    if rel_data.get("standalone_question") and rel_data["standalone_question"] != ans_data.get("question"):
+                        st.markdown(f"↳ **Çözümlenen Müstakil Soru:** `{rel_data['standalone_question']}`")
+                else:
+                    st.markdown(
+                        "**🆕 Adım 0 (Bağlı Soru Analizi — `relation_instruction.txt`):** "
+                        "`Önceki Sorudan BAĞIMSIZ Yeni Konu (Eski sohbet bağlamı izole edildi)`"
+                    )
+                if rel_data.get("reason"):
+                    st.caption(f"Gerekçe: {rel_data['reason']}")
+
+        vis_data = ans_data.get("vision") or {}
+        if vis_data:
+            with st.container(border=True):
+                has_txt = vis_data.get("has_readable_text")
+                v_fname = vis_data.get("filename", "Görsel")
+                v_model = vis_data.get("model", "qwen3-vl:4b")
+                if has_txt:
+                    st.markdown(
+                        f"**👁️ Vision LLM Görsel Analizi (`{v_model}` — `{v_fname}`):** "
+                        "`✅ Okunabilir Yazı Tespit Edildi ve Yanıta İşlendi`"
+                    )
+                    if vis_data.get("visual_summary"):
+                        st.caption(vis_data["visual_summary"])
+                    if vis_data.get("extracted_markdown"):
+                        with st.expander("📝 Görselden Çıkarılan Metni / El Yazısını Gör", expanded=False):
+                            st.markdown(vis_data["extracted_markdown"])
+                else:
+                    st.markdown(
+                        f"**👁️ Vision LLM Görsel Analizi (`{v_model}` — `{v_fname}`):** "
+                        "`⚠️ Görselde Okunabilir Bir Yazı Bulunamadı`"
+                    )
+                    if vis_data.get("visual_summary"):
+                        st.caption(vis_data["visual_summary"])
+
+        router_data = ans_data.get("router") or {}
+        if router_data:
+            r_badge = router_data.get("badge", "📚 Doküman Arama")
+            r_reason = router_data.get("reason", "")
+            with st.container(border=True):
+                st.markdown(f"**🧭 Adım 1 (Function Calling Yönlendirici Kararı):** `{r_badge}`")
+                if r_reason and r_reason != r_badge:
+                    st.caption(f"Gerekçe: {r_reason}")
+                t_calls = router_data.get("tool_calls") or []
+                if t_calls:
+                    with st.expander(f"🔧 Çağrılan Function Calling Araçları ({len(t_calls)} araç)", expanded=False):
+                        st.json(t_calls)
+
+        sql_results_list = ans_data.get("sql_results") or []
+        if sql_results_list:
+            st.markdown("### 🗄️ Adım 2A: PostgreSQL Text-to-SQL Sorgusu ve Canlı Sonuç Tablosu")
+            for s_idx, s_item in enumerate(sql_results_list, start=1):
+                retry_tag = " *(🔄 Otomatik Şema Düzeltme Uygulandı)*" if s_item.get("retried") and s_item.get("ok") else ""
+                with st.container(border=True):
+                    st.markdown(
+                        f"**SQL Sorgusu #{s_idx}** — `{s_item.get('row_count', 0)}` satır döndü{retry_tag}"
+                    )
+                    if s_item.get("explanation"):
+                        st.caption(s_item["explanation"])
+                    if s_item.get("sql"):
+                        st.code(s_item["sql"], language="sql")
+                    if s_item.get("ok"):
+                        rows_data = s_item.get("rows") or []
+                        if rows_data:
+                            st.dataframe(pd.DataFrame(rows_data), use_container_width=True, hide_index=True)
+                        else:
+                            st.info("Sorgu başarıyla çalıştı ancak eşleşen satır bulunamadı (0 kayıt).")
+                    else:
+                        st.error(f"Text-to-SQL Hatası: {s_item.get('error')}")
+
         agentic_data = ans_data.get("agentic") or {}
         if agentic_data.get("enabled"):
             if agentic_data.get("triggered_rescue"):
@@ -541,75 +668,76 @@ with tab2:
                     if rq != sq:
                         st.caption(f"↳ Qdrant Hibrit Arama Sorgusu: `{rq}`")
 
-        st.divider()
-        r_col1, r_col2 = st.columns(2)
+        if router_data.get("use_rag", True):
+            st.divider()
+            r_col1, r_col2 = st.columns(2)
 
-        with r_col1:
-            raw_cands = ans_data.get("raw_candidates", [])
-            st.markdown(f"### 🧲 Adım 2: Qdrant Hibrit Arama ({len(raw_cands)} Aday - RRF)")
-            st.caption("Genişletilmiş Prefetch + Dense/Sparse RRF birleşimiyle gelen ham sıralama")
-            for i, cand in enumerate(raw_cands):
-                c_meta = cand.get("metadata", {})
-                c_src = c_meta.get("source") or "Doküman"
-                with st.expander(f"#{i + 1} | {c_src} (S. {c_meta.get('page')}) — {cand['text'][:60]}..."):
-                    st.write(cand["text"])
+            with r_col1:
+                raw_cands = ans_data.get("raw_candidates", [])
+                st.markdown(f"### 🧲 Adım 2: Qdrant Hibrit Arama ({len(raw_cands)} Aday - RRF)")
+                st.caption("Genişletilmiş Prefetch + Dense/Sparse RRF birleşimiyle gelen ham sıralama")
+                for i, cand in enumerate(raw_cands):
+                    c_meta = cand.get("metadata", {})
+                    c_src = c_meta.get("source") or "Doküman"
+                    with st.expander(f"#{i + 1} | {c_src} (S. {c_meta.get('page')}) — {cand['text'][:60]}..."):
+                        st.write(cand["text"])
 
-        with r_col2:
-            sources = ans_data.get("sources", [])
-            st.markdown(f"### 🏆 Adım 3: BGE-Reranker-v2-M3 (Seçilen İlk {len(sources)})")
-            st.caption("Temiz doğal soru ile Cross-Encoder tarafından puanlanıp LLM'e gönderilen en alakalı parçalar")
-            for i, src in enumerate(sources):
-                score = src["score"]
-                s_meta = src.get("metadata", {})
-                s_doc = s_meta.get("source") or "Doküman"
-                s_sec = f" | `Bölüm: {s_meta.get('section')}`" if s_meta.get("section") else ""
-                exp_text = src.get("expanded_text") or src["text"]
-                exp_mode = s_meta.get("expansion_mode", "single")
-                exp_badge = ""
-                if exp_mode == "parent_block" and len(exp_text) > len(src["text"]):
-                    exp_badge = f" | 🧩 `Parent Bağlam: {len(src['text'])} → {len(exp_text)} kar.`"
-                elif exp_mode == "neighbor_window" and len(exp_text) > len(src["text"]):
-                    exp_badge = f" | 🧩 `Komşu Pencere: {len(src['text'])} → {len(exp_text)} kar.`"
+            with r_col2:
+                sources = ans_data.get("sources", [])
+                st.markdown(f"### 🏆 Adım 3: BGE-Reranker-v2-M3 (Seçilen İlk {len(sources)})")
+                st.caption("Temiz doğal soru ile Cross-Encoder tarafından puanlanıp LLM'e gönderilen en alakalı parçalar")
+                for i, src in enumerate(sources):
+                    score = src["score"]
+                    s_meta = src.get("metadata", {})
+                    s_doc = s_meta.get("source") or "Doküman"
+                    s_sec = f" | `Bölüm: {s_meta.get('section')}`" if s_meta.get("section") else ""
+                    exp_text = src.get("expanded_text") or src["text"]
+                    exp_mode = s_meta.get("expansion_mode", "single")
+                    exp_badge = ""
+                    if exp_mode == "parent_block" and len(exp_text) > len(src["text"]):
+                        exp_badge = f" | 🧩 `Parent Bağlam: {len(src['text'])} → {len(exp_text)} kar.`"
+                    elif exp_mode == "neighbor_window" and len(exp_text) > len(src["text"]):
+                        exp_badge = f" | 🧩 `Komşu Pencere: {len(src['text'])} → {len(exp_text)} kar.`"
 
-                agent_badge = " | 🤖 `2. Tur Kurtarma`" if s_meta.get("rescued_by_agent") else ""
+                    agent_badge = " | 🤖 `2. Tur Kurtarma`" if s_meta.get("rescued_by_agent") else ""
 
-                # Fosforlu vurgu tüm üst bağlamı değil, tam eşleşen keskin Child parçayı boyasın
-                highlight_page = s_meta.get("child_page") or s_meta.get("page", 1)
+                    # Fosforlu vurgu tüm üst bağlamı değil, tam eşleşen keskin Child parçayı boyasın
+                    highlight_page = s_meta.get("child_page") or s_meta.get("page", 1)
 
-                with st.container(border=True):
-                    st.markdown(
-                        f"**Sıra #{i + 1}** | 🎯 **Skor:** `{score:.4f}` | "
-                        f"`{s_doc} — Sayfa: {s_meta.get('page')}`{s_sec}{exp_badge}{agent_badge}"
-                    )
-                    st.write(src["text"])
+                    with st.container(border=True):
+                        st.markdown(
+                            f"**Sıra #{i + 1}** | 🎯 **Skor:** `{score:.4f}` | "
+                            f"`{s_doc} — Sayfa: {s_meta.get('page')}`{s_sec}{exp_badge}{agent_badge}"
+                        )
+                        st.write(src["text"])
 
-                    if len(exp_text) > len(src["text"]) + 20:
-                        with st.expander(f"🧩 Ollama'ya Gönderilen Genişletilmiş Üst Bağlamı Gör ({len(exp_text)} karakter)", expanded=False):
-                            st.write(exp_text)
+                        if len(exp_text) > len(src["text"]) + 20:
+                            with st.expander(f"🧩 Ollama'ya Gönderilen Genişletilmiş Üst Bağlamı Gör ({len(exp_text)} karakter)", expanded=False):
+                                st.write(exp_text)
 
-                    card_key = f"src::{i}::{s_doc}::{highlight_page}"
-                    if s_doc.lower().endswith(".pdf"):
-                        if st.button(
-                            f"🖼️ Sayfa {highlight_page} Görselini Aç (Keskin Fosforlu Vurgu)",
-                            key=f"btn_render_{i}",
-                            use_container_width=True,
-                        ):
+                        card_key = f"src::{i}::{s_doc}::{highlight_page}"
+                        if s_doc.lower().endswith((".pdf", ".jpg", ".jpeg", ".png", ".webp")):
+                            if st.button(
+                                f"🖼️ Sayfa {highlight_page} Görselini Aç (Keskin Fosforlu Vurgu)",
+                                key=f"btn_render_{i}",
+                                use_container_width=True,
+                            ):
+                                if card_key in st.session_state["rendered_pages"]:
+                                    del st.session_state["rendered_pages"][card_key]
+                                else:
+                                    with st.spinner("PDF sayfası çiziliyor ve eşleşen çekirdek parça vurgulanıyor..."):
+                                        st.session_state["rendered_pages"][card_key] = request_highlighted_page(
+                                            s_doc,
+                                            highlight_page,
+                                            src["text"],
+                                        )
+
                             if card_key in st.session_state["rendered_pages"]:
-                                del st.session_state["rendered_pages"][card_key]
-                            else:
-                                with st.spinner("PDF sayfası çiziliyor ve eşleşen çekirdek parça vurgulanıyor..."):
-                                    st.session_state["rendered_pages"][card_key] = request_highlighted_page(
-                                        s_doc,
-                                        highlight_page,
-                                        src["text"],
+                                c_res = st.session_state["rendered_pages"][card_key]
+                                if c_res["ok"]:
+                                    st.caption(
+                                        f"✨ Sayfa {c_res['resolved_page']} üzerinde **{c_res['highlights']}** satır/kutu sarı fosforlu işaretlendi:"
                                     )
-
-                        if card_key in st.session_state["rendered_pages"]:
-                            c_res = st.session_state["rendered_pages"][card_key]
-                            if c_res["ok"]:
-                                st.caption(
-                                    f"✨ Sayfa {c_res['resolved_page']} üzerinde **{c_res['highlights']}** satır/kutu sarı fosforlu işaretlendi:"
-                                )
-                                st.image(c_res["png"], use_container_width=True)
-                            else:
-                                st.warning(c_res["error"])
+                                    st.image(c_res["png"], use_container_width=True)
+                                else:
+                                    st.warning(c_res["error"])

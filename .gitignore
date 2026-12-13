@@ -10,15 +10,18 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 
-# Yerel vektör veritabanı, yüklenen belgeler ve geçici dosyalar
+# Yerel vektör veritabanı, PostgreSQL veri dizini, yüklenen belgeler ve geçici dosyalar
 qdrant_db/
+postgres_db/
 stored_docs/
 temp_uploads/
 
-# Canlı çalışma zamanı hata günlüğü ve yerel test belgeleri
+# Canlı çalışma zamanı hata günlüğü, yerel raporlar ve test belgeleri
 hatalar.md
+Cumartesi_Gelisim_ve_Yol_Haritasi_Raporu.pdf
 test_taranmis_porter.pdf
 test_finans_tablosu.xlsx
+test_el_yazisi_notlar.jpg
 *.log
 
 # IDE ve işletim sistemi dosyaları

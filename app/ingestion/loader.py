@@ -122,21 +122,42 @@ def _format_ocr_boxes(ocr_result: list) -> str:
     return "".join(output_chunks).strip()
 
 
-def ocr_pdf_page(page: pymupdf.Page, dpi: Optional[int] = None) -> str:
-    """Tek bir PDF sayfasını bellekte PNG'ye çevirip RapidOCR ile metin/Markdown çıkarır."""
-    engine = _get_ocr_engine()
-    if engine is None:
-        return ""
+def ocr_pdf_page(page: pymupdf.Page, dpi: Optional[int] = None, use_vision_llm: bool = False) -> str:
+    """
+    Tek bir PDF sayfasını bellekte PNG'ye çevirir.
+    use_vision_llm=True ise önce Vision LLM (qwen3-vl:4b) ile okunabilir yazı kontrolü ve el yazısı/tablo
+    çıkarımı yapar; Vision LLM ulaşılamazsa yedek olarak RapidOCR kullanır.
+    """
     render_dpi = dpi or settings.OCR_DPI
     pix = page.get_pixmap(dpi=render_dpi, colorspace=pymupdf.csRGB)
     img_bytes = pix.tobytes("png")
+
+    if use_vision_llm:
+        try:
+            from app.ingestion.vision_llm import analyze_image_with_vision_llm
+
+            v_res = analyze_image_with_vision_llm(img_bytes, source_hint=f"PDF Sayfa {page.number + 1}")
+            if v_res.get("has_readable_text") and (v_res.get("extracted_markdown") or "").strip():
+                return v_res["extracted_markdown"].strip()
+            if v_res.get("has_readable_text") is False:
+                return ""
+        except Exception as exc:
+            log_error(
+                source="PDF Loader (Vision LLM Fallback)",
+                title=f"Sayfa {page.number + 1} Vision LLM Okuma Uyarısı (RapidOCR Yedeğine Geçildi)",
+                error=exc,
+            )
+
+    engine = _get_ocr_engine()
+    if engine is None:
+        return ""
     ocr_result, _ = engine(img_bytes)
     if not ocr_result:
         return ""
     return _format_ocr_boxes(ocr_result)
 
 
-def load_pdf(file_path: str, enable_ocr: Optional[bool] = None) -> list[dict]:
+def load_pdf(file_path: str, enable_ocr: Optional[bool] = None, use_vision_llm: bool = False) -> list[dict]:
     """
     PDF sayfalarını tablo ve başlık yapısını koruyarak Markdown formatında çıkarır.
     1. Metin katmanlı sayfalarda pymupdf4llm + eksik metin kurtarma (PyMuPDF fallback) uygular.
@@ -150,12 +171,20 @@ def load_pdf(file_path: str, enable_ocr: Optional[bool] = None) -> list[dict]:
         orig_raw_texts = [(doc[i].get_text("text") or "").strip() for i in range(total_pages)]
         orig_has_images = [bool(doc[i].get_images()) for i in range(total_pages)]
 
+        # Çok büyük (ör. 300+ sayfalık) basılı kitaplarda her sayfaya LLM çağrısı saatler sürmesin diye
+        # Vision LLM'i makul sayfa sayısına sahip taranmış/el yazısı PDF'lerde etkinleştir
+        scanned_candidates = sum(
+            1 for i in range(total_pages) if len(orig_raw_texts[i]) < 40 and orig_has_images[i]
+        )
+        effective_vision_pdf = use_vision_llm and (scanned_candidates <= 25)
+        use_pymupdf_builtin_ocr = use_ocr and not effective_vision_pdf
+
         md_by_page: dict[int, str] = {}
         try:
             md_pages = pymupdf4llm.to_markdown(
                 doc,
                 page_chunks=True,
-                use_ocr=use_ocr,
+                use_ocr=use_pymupdf_builtin_ocr,
                 dpi=settings.OCR_DPI,
             )
             for idx, item in enumerate(md_pages):
@@ -188,9 +217,9 @@ def load_pdf(file_path: str, enable_ocr: Optional[bool] = None) -> list[dict]:
 
             # Durum A: Taranmış / Metin Katmansız Resim Sayfası (veya sadece sayfa no/filigran içeren görsel sayfa)
             if len(raw_text) < 40 and len(md_text) < 40 and has_images:
-                if use_ocr:
+                if use_ocr or effective_vision_pdf:
                     try:
-                        ocr_text = ocr_pdf_page(page_obj)
+                        ocr_text = ocr_pdf_page(page_obj, use_vision_llm=effective_vision_pdf)
                     except Exception as exc:
                         log_error(
                             source="PDF Loader (RapidOCR)",

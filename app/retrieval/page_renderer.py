@@ -150,9 +150,30 @@ def render_highlighted_page(
     pdf_path = resolve_stored_pdf(source_name)
     if pdf_path is None:
         raise FileNotFoundError(
-            f"'{source_name}' dosyasının orijinal PDF kopyası stored_docs/ içinde bulunamadı. "
-            "Görsel sayfa önizlemesi için bu PDF'i 1. Sekmeden bir kez yeniden yüklemeniz yeterlidir."
+            f"'{source_name}' dosyasının orijinal kopyası stored_docs/ içinde bulunamadı. "
+            "Görsel önizleme için bu dosyayı 1. Sekmeden bir kez yeniden yüklemeniz yeterlidir."
         )
+
+    ext = pdf_path.suffix.lower()
+    if ext in {".jpg", ".jpeg", ".png", ".webp"}:
+        # Doğrudan yüklenmiş resim / el yazısı defter fotoğrafını PDF sayfasına sarıp (varsa kutu vurgusuyla) PNG döndür
+        raw_img = pdf_path.read_bytes()
+        img_pix = pymupdf.Pixmap(raw_img)
+        doc = pymupdf.open()
+        try:
+            pg = doc.new_page(width=img_pix.width, height=img_pix.height)
+            pg.insert_image(pymupdf.Rect(0, 0, img_pix.width, img_pix.height), stream=raw_img)
+            rects = _find_ocr_image_rects(pg, highlight_text, dpi=72) if (highlight_text and highlight_text.strip()) else []
+            if rects:
+                shape = pg.new_shape()
+                for r in rects:
+                    shape.draw_rect(pymupdf.Rect(r.x0 - 2, r.y0 - 1, r.x1 + 2, r.y1 + 1))
+                shape.finish(color=(0.92, 0.72, 0.0), fill=(1.0, 0.94, 0.15), width=0.8, fill_opacity=0.34)
+                shape.commit(overlay=True)
+            out_pix = pg.get_pixmap(dpi=72, colorspace=pymupdf.csRGB)
+            return out_pix.tobytes("png"), 1, len(rects)
+        finally:
+            doc.close()
 
     doc = pymupdf.open(str(pdf_path))
     try:

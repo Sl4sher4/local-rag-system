@@ -2,14 +2,16 @@
 
 ## 🌐 Overview (English)
 
-A **100% offline, privacy-first enterprise RAG (Retrieval-Augmented Generation)** platform built with **FastAPI**, **Qdrant**, **BAAI/bge-m3**, **BAAI/bge-reranker-v2-m3**, **RapidOCR**, **Ollama (`Qwen2.5:7b`)**, and **Streamlit**. All document ingestion, OCR, vector indexing, reranking, and LLM inference run locally on-device with zero external cloud calls.
+A **100% offline, privacy-first enterprise Hybrid AI & RAG** platform built with **FastAPI**, **PostgreSQL 16 (Embedded + Text-to-SQL)**, **Qdrant**, **BAAI/bge-m3**, **BAAI/bge-reranker-v2-m3**, **Ollama (`Qwen2.5:7b` + `Qwen3-VL:4b-instruct` Vision LLM)**, and **Streamlit**. All document ingestion, handwritten/image vision reading, vector indexing, reranking, function-calling routing, SQL analytics, and LLM inference run locally on-device (optimized for 8 GB VRAM GPUs such as NVIDIA RTX 4060) with zero external cloud calls.
 
 Designed to eliminate hallucinations on large, multi-format corpora (PDF, scanned images, DOCX, PPTX, XLSX, CSV, Markdown, and live Web URLs), the pipeline combines **Parent-Child hierarchical chunking** (`600 → 2000` chars), **Dense + Sparse hybrid retrieval** fused via **Qdrant Reciprocal Rank Fusion (RRF)**, **Cross-Encoder precision reranking**, an autonomous **Corrective Agentic RAG** rescue loop that reformulates queries when evidence confidence is low, **two-layer Sandwich Prompt Injection defense**, and **PyMuPDF visual citation highlighting** that renders the original PDF page with yellow bounding-box highlights over the exact source sentences.
 
 **Key Highlights:**
-- **Hybrid Dense + Sparse Search & Cross-Encoder Reranking:** Combines semantic (`Dense`) and exact lexical/code (`Sparse`) vectors via `BAAI/bge-m3` + Qdrant RRF, followed by top-K `bge-reranker-v2-m3` scoring.
-- **Corrective Agentic Retrieval & Visual Grounding:** Autonomous second-pass query reformulation on weak retrieval scores + one-click original PDF page rendering with highlighted evidence spans and offline `RapidOCR` (ONNX Runtime) fallback.
-- **Security & Automated Evaluation:** Two-layer Prompt Injection defense, SSRF / Path Traversal guards, and an 8-scenario automated prompt benchmark suite (`eval_prompt.py`).
+- **Function Calling Router & Self-Correcting PostgreSQL Text-to-SQL:** Dynamically decides via native tool calling whether to query **RAG documents (`search_rag_documents`)**, the **PostgreSQL 16 enterprise company database (`query_company_postgres`)**, or **both simultaneously**, enforcing read-only `SELECT` guards (`SET TRANSACTION READ ONLY`) with automatic SQL error self-correction.
+- **Vision LLM Handwriting & Image Gate (`qwen3-vl:4b-instruct`):** Direct `.jpg/.png/.webp` ingestion and inline query attachments governed by `vision_instruction.txt` (verifies `has_readable_text` before transcribing bilingual Turkish/English handwriting, tables, and diagrams).
+- **Follow-up Question Relation Analyzer (`relation_instruction.txt`):** Classifies multi-turn queries as related follow-ups (resolving pronouns into standalone questions) or independent topic switches (isolating prior chat history to prevent context contamination).
+- **Hybrid Dense + Sparse Search, Corrective Agentic RAG & Visual Grounding:** `BAAI/bge-m3` + Qdrant RRF + `bge-reranker-v2-m3`, autonomous 2nd-pass query reformulation, and one-click original PDF/image rendering with yellow evidence highlights.
+- **Security, Zero-Hallucination SQL Circuit Breaker & Automated Evaluation:** Read-only SQL AST/token firewall + `_check_pure_sql_guard` (physically blocks LLM number hallucination when SQL fails or returns 0 rows), background async search worker (`/ask/async`) with live Minesweeper notifications, two-layer Prompt Injection defense, SSRF / Path Traversal guards, 22 unit/integration tests, and an 8-scenario prompt benchmark (`eval_prompt.py`).
 
 ---
 
@@ -29,9 +31,15 @@ Designed to eliminate hallucinations on large, multi-format corpora (PDF, scanne
   - Belgeler başlık ve Markdown tablolarını koruyarak **600 karakterlik alt (child)** ve **2.000 karakterlik üst (parent)** parçalara ayrılır + komşu pencere genişletmesi uygulanır.
   - İlk 16 aday parça `BAAI/bge-reranker-v2-m3` Cross-Encoder modeliyle derinlemesine puanlanarak en yüksek kanıt değerine sahip parçalar seçilir.
 - **🤖 Öz-Denetimli Kurtarma Ajanı (Agentic Corrective RAG):** İlk aramadaki kanıt skoru eşik değerin altında kaldığında ajan eksikliği tespit eder, sorguyu farklı anahtar terimlerle yeniden formüle ederek otonom **2. tur kurtarma araması** başlatır.
-- **🖍️ Görsel Kanıt & Çevrimdışı OCR:**
-  - Taranmış (resim tabanlı) PDF sayfalarını `RapidOCR (ONNX Runtime)` ile otomatik algılayıp metne dönüştürür.
-  - Üretilen her cevabın kaynağına (`[belge.pdf, Sayfa X]`) tıklandığında `PyMuPDF` tabanlı görüntüleyici gerçek PDF sayfasını yüksek çözünürlüklü render eder ve **bilginin alındığı satırları sarı fosforlu kalemle vurgular**.
+- **🧭 Function Calling Yönlendirici & Kendi Kendini Düzelten PostgreSQL Text-to-SQL:**
+  - Soruya ezbere cevap vermeden önce Ollama `tools` (Function Calling) ile **Sadece RAG Dokümanları**, **Sadece PostgreSQL Şirket Veritabanı** veya **Hibrit (RAG + PostgreSQL Birlikte)** kararı verir.
+  - Yerleşik **PostgreSQL 16.15** kurumsal veri seti (`100` ürün, `500` cari hesap, `25` çalışan / `12` satışçı, aylık `1.096+` alış-satış hareketi, `11.276` muhasebe fişi ve `2022–2026` 5 yıllık satışçı performansı) ile sıfır kurulumla çalışır; canlı **ER Diyagramı & PK/FK Tablo İnceleyici** sayfası sunar.
+- **👁️ Vision LLM Görsel & El Yazısı Okuma (`qwen3-vl:4b-instruct` — RTX 4060 %100 GPU):**
+  - `.jpg`, `.jpeg`, `.png`, `.webp` görsellerde ve taranmış sayfalarda `vision_instruction.txt` ile önce **okunabilir yazı kontrolü (`has_readable_text`)** yapar; çift dilli el yazısı defter notlarını ve tabloları cevaba işler, yazısız görsellerde uydurma yapmaz.
+- **🔗 Bağlı Soru İlişki Analizcisi (`relation_instruction.txt`):**
+  - Çok turlu sohbette yeni sorunun önceki turlarla bağlantılı olup olmadığını analiz eder; ilişkiliyse zamirleri çözer, bağımsız yeni konuysa eski sohbet bağlamını izole eder.
+- **⚡ Arka Plan Asenkron Sorgu İşçisi & Mayın Tarlası Canlı Bildirimi (`/ask/async`, `app/ui_notifier.py`):**
+  - Uzun hibrit aramalar çalışırken sekme değiştirilse bile sorgu arka planda kesintisiz devam eder; Mayın Tarlası sayfasında oyunu sıfırlamadan canlı ilerleme çubuğu ve sesli/görsel bildirim sunar.
 - **🛡️ Güvenlik & Otomatik Değerlendirme (Benchmark):**
   - **Çift Katmanlı Prompt Injection Kalkanı:** Girdi dezenfeksiyonu + `<zorunlu_denetim>` *Sandwich Defense* mimarisi ve yüklemelerde *Path Traversal* koruması.
   - **Çok Formatlı Yükleme:** PDF, DOCX, PPTX, XLSX, CSV, Markdown, TXT ve canlı Web URL ayrıştırma.
@@ -42,26 +50,27 @@ Designed to eliminate hallucinations on large, multi-format corpora (PDF, scanne
 ## 🏗️ Sistem Mimarisi
 
 ```text
-[PDF / DOCX / PPTX / XLSX / CSV / Web URL]
+[Kullanıcı Sorusu + (Opsiyonel) El Yazısı / Görsel Eki]
                     │
                     ▼
-   1. Yükleme & Otomatik Lokal OCR (PyMuPDF4LLM + RapidOCR ONNX)
+   1. Bağlı Soru İlişki Analizcisi (relation_checker.py)
+      └──► İlişkiliyse zamiri çözer | Yeni konuysa eski geçmişi izole eder
                     │
                     ▼
-   2. Başlık/Tablo Koruyucu Parent-Child Chunker (600 -> 2000 kr)
+   2. Vision LLM Görsel Okuma Kapısı (qwen3-vl:4b-instruct — %100 GPU)
+      └──► OKUNABILIR_YAZI kontrolü + Çift dilli (TR/EN) el yazısı & tablo okuma
                     │
                     ▼
-   3. Hibrit Vektörleme (BAAI/bge-m3: Dense + Sparse) ──► Qdrant RRF
+   3. Function Calling Yönlendirici (Ollama Tools: RAG / PostgreSQL / Hibrit)
+      ├──► [RAG Rotası] BAAI/bge-m3 (Dense+Sparse) ──► Qdrant RRF ──► BGE-Reranker
+      │                 └──► [Düşük Kanıt?] ──► Agentic 2. Tur Kurtarma Araması
+      └──► [SQL Rotası] PostgreSQL 16.15 (READ ONLY + 3 Tur Self-Correcting SQL)
                     │
                     ▼
-   4. Cross-Encoder Reranker (BAAI/bge-reranker-v2-m3)
-      └──► [Düşük Kanıt Skoru?] ──► Agentic 2. Tur Kurtarma Araması
+   4. Güvenlik Kalkanı (Sandwich Defense + SQL Devre Kesicisi) + Qwen2.5:7b (16K ctx)
                     │
                     ▼
-   5. Güvenlik Kalkanı (Sandwich Defense) + Ollama (Qwen2.5:7b, 16K ctx)
-                    │
-                    ▼
-   6. Kaynak Atıflı Yanıt + Sarı Fosforlu Orijinal PDF Sayfa Kanıtı (Streamlit UI)
+   5. Kaynak Atıflı Yanıt + Sarı Fosforlu PDF/Görsel Kanıtı + Arka Plan Bildirimi
 ```
 
 ---
@@ -70,9 +79,10 @@ Designed to eliminate hallucinations on large, multi-format corpora (PDF, scanne
 
 ### 1. Ön Gereksinimler
 - **Python 3.11 / 3.12**
-- **[Ollama](https://ollama.com/)** kurulu olmalı ve varsayılan LLM indirilmiş olmalıdır:
+- **[Ollama](https://ollama.com/)** kurulu olmalı ve metin + görsel modelleri indirilmiş olmalıdır (8 GB VRAM RTX 4060 uyumlu):
   ```bash
   ollama pull qwen2.5:7b
+  ollama pull qwen3-vl:4b-instruct
   ```
 - *(Önerilen)* CUDA destekli NVIDIA GPU (`FP16` hızlandırması için; CPU üzerinde de otomatik çalışır).
 
@@ -117,30 +127,42 @@ python eval_prompt.py
 ```text
 local-rag-system/
 ├── app/
-│   ├── main.py                  # FastAPI uç noktaları ve arama/yükleme orkestrasyonu
+│   ├── main.py                  # FastAPI uç noktaları, /ask/async işçisi ve RAG+SQL+Vision orkestrasyonu
+│   ├── ui_notifier.py           # Sekmeler arası arka plan arama takibi ve sesli/görsel bildirim bileşeni
 │   ├── core/
-│   │   ├── config.py            # Pydantic tabanlı model, bağlam (16K) ve OCR ayarları
-│   │   └── error_logger.py      # Yapılandırılmış hata yakalama ve günlükleme katmanı
+│   │   ├── config.py            # Pydantic tabanlı model, PostgreSQL, Vision ve 16K bağlam ayarları
+│   │   └── error_logger.py      # hatalar.md canlı otomatik hata yakalama ve günlükleme katmanı
+│   ├── db/
+│   │   ├── postgres.py          # Gömülü/Harici PostgreSQL 16 motoru, PK/FK şema ve READ ONLY SQL kalkanı
+│   │   ├── company_seeder.py    # 100 ürün, 500 cari, 25 çalışan, 13.6K hareket, 5 yıllık performans üretici
+│   │   └── text_to_sql.py       # Kendi kendini düzelten (self-correcting) PostgreSQL Text-to-SQL motoru
 │   ├── ingestion/
-│   │   ├── loader.py            # Sıfır sayfa kayıplı PDF okuyucu + otomatik RapidOCR
-│   │   ├── multi_loader.py      # DOCX, PPTX, XLSX, CSV, MD, TXT ve Web URL ayrıştırıcı
+│   │   ├── loader.py            # Sıfır sayfa kayıplı PDF okuyucu + Vision LLM / RapidOCR desteği
+│   │   ├── vision_llm.py        # qwen3-vl:4b-instruct okunabilir yazı kontrolü ve el yazısı okuyucu
+│   │   ├── multi_loader.py      # DOCX, PPTX, XLSX, CSV, MD, TXT, JPG/PNG/WEBP ve Web URL ayrıştırıcı
 │   │   └── chunker.py           # Tablo/başlık koruyucu Parent-Child metin bölücü
 │   ├── retrieval/
+│   │   ├── tool_router.py       # Ollama Function Calling yönlendirici (RAG vs PostgreSQL vs Hibrit)
 │   │   ├── embedder.py          # BAAI/bge-m3 Dense + Sparse hibrit vektör üretici
 │   │   ├── vector_store.py      # Qdrant RRF birleştirme ve komşu pencere genişletici
 │   │   ├── reranker.py          # BAAI/bge-reranker-v2-m3 Cross-Encoder puanlayıcı
 │   │   ├── agentic.py           # Eksik kanıtta 2. tur kurtarma araması yapan ajan
-│   │   └── page_renderer.py     # PDF sayfası üzerinde kaynak cümle fosforlama motoru
+│   │   └── page_renderer.py     # PDF ve görseller üzerinde kaynak cümle fosforlama motoru
 │   └── generation/
-│       └── llm.py               # Çift dilli sorgu genişletme, güvenlik kalkanı ve Ollama akışı
+│       ├── relation_checker.py  # Bağlı soru ilişki analizcisi ve konu izolasyon katmanı
+│       └── llm.py               # Çok kaynaklı (RAG + SQL + Vision) sentez, güvenlik kalkanı ve akış
 ├── pages/
-│   └── 1_Mayin_Tarlasi.py       # Bekleme molaları için sıfır gecikmeli HTML5/JS mini oyun
+│   ├── 1_Mayin_Tarlasi.py       # Bekleme molaları için sıfır gecikmeli HTML5/JS mini oyun
+│   └── 2_Sirket_Veritabani.py   # Canlı PostgreSQL ER diyagramı, PK/FK tablo şeması ve SQL konsolu
 ├── tests/
-│   └── test_pipeline.py         # Uçtan uca birim ve entegrasyon testleri
-├── ui.py                        # Streamlit kullanıcı arayüzü (canlı akış ve görsel kanıt)
-├── run.py                       # FastAPI + Streamlit birleşik süreç yöneticisi
+│   └── test_pipeline.py         # 22 kapsamlı birim ve entegrasyon testi
+├── ui.py                        # Streamlit kullanıcı arayüzü (Function Calling, SQL, Vision ve RAG izleyici)
+├── run.py                       # FastAPI + PostgreSQL + Qdrant + Streamlit birleşik başlatıcı
+├── seed_company_db.py           # Kurumsal PostgreSQL veri setini başlatan/sıfırlayan CLI aracı
 ├── eval_prompt.py               # Otomatik prompt değerlendirme ve kıyaslama aracı
-├── instruction.txt              # Canlı düzenlenebilir sistem talimatı
+├── instruction.txt              # Canlı düzenlenebilir ana sistem talimatı
+├── relation_instruction.txt     # Bağlı soru ve zamir çözümleme talimatı
+├── vision_instruction.txt       # Vision LLM okunabilir yazı ve el yazısı çıkarma talimatı
 ├── PROJE_HIKAYESI_VE_REHBER.md  # Detaylı mimari hikaye ve 23 hata çözüm rehberi
 ├── requirements.txt             # Python bağımlılıkları
 ├── .env.example                 # Ortam değişkenleri şablonu

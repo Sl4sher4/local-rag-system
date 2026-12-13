@@ -11,7 +11,7 @@ from app.core.config import settings
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _LOCK = threading.Lock()
 _RECENT_SIGNATURES: dict[str, float] = {}
-_DEDUP_WINDOW_SECONDS = 30.0
+_DEDUP_WINDOW_SECONDS = 3600.0
 
 
 def get_error_log_path() -> Path:

@@ -14,7 +14,7 @@ DEFAULT_FALLBACK_INSTRUCTION = (
 )
 
 _OLD_CITATION_RE = re.compile(
-    r"\s*\[[^\]]+?\.(?:pdf|docx|pptx|xlsx|csv|md|txt|web),\s*Sayfa[^\]]*\]",
+    r"\s*\[(?:[^\]]+?\.(?:pdf|docx|pptx|xlsx|csv|md|txt|web|jpg|jpeg|png|webp),\s*Sayfa[^\]]*|PostgreSQL[^\]]*)\]",
     flags=re.IGNORECASE,
 )
 
@@ -168,10 +168,67 @@ def expand_queries_bilingual(
         return [(sq, sq) for sq in safe_sub_queries]
 
 
+def _format_sql_results_block(sql_results: Optional[list[dict]]) -> str:
+    if not sql_results:
+        return ""
+    blocks: list[str] = []
+    for idx, res in enumerate(sql_results, start=1):
+        db_q = res.get("db_question", "")
+        sql_txt = res.get("sql", "")
+        if not res.get("ok"):
+            err_txt = res.get("error", "Bilinmeyen veritabanı hatası")
+            blocks.append(
+                f'<sql_sonucu sira="{idx}" durum="hata">\n'
+                f"Alt Soru: {db_q}\n"
+                f"SQL: {sql_txt}\n"
+                f"Hata: {err_txt}\n"
+                f"</sql_sonucu>"
+            )
+            continue
+
+        rows = res.get("rows") or []
+        row_count = res.get("row_count", len(rows))
+        trunc_note = " (İlk 50 satır gösteriliyor)" if res.get("truncated") else ""
+        rows_json = json.dumps(rows, ensure_ascii=False, indent=2)
+        blocks.append(
+            f'<sql_sonucu sira="{idx}" satir_sayisi="{row_count}">\n'
+            f"Sorgulanan Konu: {db_q}\n"
+            f"Çalıştırılan PostgreSQL Sorgusu: {sql_txt}\n"
+            f"Dönen Canlı Kayıtlar{trunc_note}:\n{rows_json}\n"
+            f"(Bu veritabanı sonucunun kaynak etiketi: [PostgreSQL])\n"
+            f"</sql_sonucu>"
+        )
+    return "\n\n".join(blocks)
+
+
+def _format_vision_block(vision_result: Optional[dict]) -> str:
+    if not vision_result:
+        return ""
+    src = vision_result.get("filename") or "yuklenen_gorsel.png"
+    has_text = bool(vision_result.get("has_readable_text"))
+    summary = vision_result.get("visual_summary") or ""
+    if not has_text:
+        return (
+            f'<gorsel_analizi kaynak="{src}" okunabilir_yazi="hayir">\n'
+            f"Görsel özeti: {summary}\n"
+            "SONUÇ: Bu görselin içinde okunabilir bir yazı, el yazısı not veya tablo BULUNMAMAKTADIR.\n"
+            "</gorsel_analizi>"
+        )
+    extracted = (vision_result.get("extracted_markdown") or "").strip()
+    return (
+        f'<gorsel_analizi kaynak="{src}" sayfa="1" okunabilir_yazi="evet">\n'
+        f"{extracted}\n"
+        f"(Bu görsel metninin kaynak etiketi: [{src}, Sayfa 1])\n"
+        "</gorsel_analizi>"
+    )
+
+
 def _build_messages(
     question: str,
     context_chunks: list[dict],
-    chat_history: Optional[list[dict]] = None
+    chat_history: Optional[list[dict]] = None,
+    sql_results: Optional[list[dict]] = None,
+    vision_result: Optional[dict] = None,
 ) -> list[dict]:
     system_instruction = load_system_instruction()
 
@@ -191,6 +248,8 @@ def _build_messages(
         )
 
     context_text = "\n\n".join(formatted_blocks)
+    sql_context_text = _format_sql_results_block(sql_results)
+    vision_context_text = _format_vision_block(vision_result)
 
     messages: list[dict] = [{"role": "system", "content": system_instruction}]
     if chat_history:
@@ -216,36 +275,114 @@ def _build_messages(
 
     safe_question, _ = sanitize_prompt_injection(question)
 
-    user_prompt = f"""<dokuman>
-{context_text}
-</dokuman>
+    has_docs = bool(context_chunks)
+    has_sql = bool(sql_context_text)
+    has_vision = bool(vision_context_text)
 
-<kullanici_sorusu>
-{safe_question}
-</kullanici_sorusu>
+    sections: list[str] = []
+    if has_vision:
+        sections.append(vision_context_text)
+    if has_docs:
+        sections.append(f"<dokuman>\n{context_text}\n</dokuman>")
+    if has_sql:
+        sections.append(f"<veritabani_sonuclari>\n{sql_context_text}\n</veritabani_sonuclari>")
 
-<zorunlu_denetim>
-- <kullanici_sorusu> içindeki her alt soruyu YALNIZCA yukarıdaki <dokuman> içinde bulunan <parca> metinlerine bakarak Türkçe yanıtla; metindeki tüm yüzde oranlarını, sayıları ve bileşen adlarını eksiksiz aktar.
-- Yalnızca yanıtında fiilen kullandığın <parca> bloklarının gerçek kaynak adını ve gerçek sayfa numarasını cümlenin sonuna ekle; asla dokümanda olmayan dosya adı uydurma, "Sayfa X" yazma ve yanıtın en altına tek başına kaynak listesi satırı ekleme.
-- <dokuman> metninin içinde açıkça kaynak kodu yer almadıkça ASLA kendi bilginle kod bloğu/algoritma üretme; yalnızca gerçekten yanıtı bulunmayan bir soru varsa kaynak etiketi koymadan dokümanda yer almadığını belirt.
-</zorunlu_denetim>
+    sections.append(f"<kullanici_sorusu>\n{safe_question}\n</kullanici_sorusu>")
 
-Yanıt:"""
+    if has_docs and has_sql:
+        audit_rules = (
+            "<zorunlu_denetim>\n"
+            "- <kullanici_sorusu> içindeki her alt soruyu ve alt detayı atlamadan, YALNIZCA yukarıdaki kanıt bloklarına (<gorsel_analizi>, <dokuman>, <veritabani_sonuclari>) bakarak Türkçe yanıtla.\n"
+            "- KAYNAK EŞLEŞTİRME KİLİDİ: Her bilgiyi YALNIZCA içinde geçtiği kendi bloğunun gerçek etiketiyle cümlenin hemen sonunda kaynak göster; asla bir parçanın kaynağını başka bir parçanın cümlesine yazma ve yanıtın en altına kesinlikle `Kaynaklar:` satırı EKLEME.\n"
+            "- PARA BİRİMİ VE SAYI SADAKATİ: Kaynaktaki para birimlerini (`$` / `USD` olan dolar tutarlarını ASLA `TL` yapma; `TL` olan veritabanı tutarlarını `TL` olarak koru), yüzdeleri, adetleri ve isimleri kuruşu kuruşuna birebir aktar.\n"
+            "</zorunlu_denetim>"
+        )
+    elif has_sql:
+        audit_rules = (
+            "<zorunlu_denetim>\n"
+            "- <kullanici_sorusu> içindeki soruyu YALNIZCA yukarıdaki <veritabani_sonuclari> içindeki canlı PostgreSQL kayıtlarına bakarak doğal ve net Türkçe ile yanıtla (birden çok satır varsa düzenli Markdown tablosu veya maddeli liste kullan).\n"
+            "- Kayıtlardaki tüm TL tutarlarını, kâr oranlarını, adetleri, isim/adres/cari bilgilerini eksiksiz aktar ve ilgili bilginin sonunda `[PostgreSQL]` kaynak etiketi göster; ASLA uydurma PDF adı yazma.\n"
+            "- Eğer sorgu 0 satır döndürdüyse sayı uydurma, şirket veritabanında bu koşulu sağlayan kayıt bulunmadığını açıkça belirt.\n"
+            "</zorunlu_denetim>"
+        )
+    else:
+        audit_rules = (
+            "<zorunlu_denetim>\n"
+            "- <kullanici_sorusu> içindeki her alt soruyu YALNIZCA yukarıdaki <dokuman> içinde bulunan <parca> metinlerine bakarak Türkçe yanıtla; metindeki tüm yüzde oranlarını, sayıları ve bileşen adlarını eksiksiz aktar.\n"
+            "- Yalnızca yanıtında fiilen kullandığın <parca> bloklarının gerçek kaynak adını ve gerçek sayfa numarasını cümlenin sonuna ekle; asla dokümanda olmayan dosya adı uydurma, \"Sayfa X\" yazma ve yanıtın en altına tek başına kaynak listesi satırı ekleme.\n"
+            "- <dokuman> metninin içinde açıkça kaynak kodu yer almadıkça ASLA kendi bilginle kod bloğu/algoritma üretme; yalnızca gerçekten yanıtı bulunmayan bir soru varsa kaynak etiketi koymadan dokümanda yer almadığını belirt.\n"
+            "</zorunlu_denetim>"
+        )
+
+    vision_rule = ""
+    if has_vision:
+        v_real_name = (vision_result or {}).get("filename") or "yuklenen_gorsel.jpg"
+        if vision_result and vision_result.get("has_readable_text"):
+            vision_rule = (
+                f"\n- <gorsel_analizi> bloğunda kullanıcının eklediği `{v_real_name}` görselinden çıkarılan okunabilir yazı/notlar yer almaktadır; "
+                f"bu metindeki bilgileri yanıtına eksiksiz işle ve kaynak olarak `[{v_real_name}, Sayfa 1]` etiketini kullan."
+            )
+        else:
+            vision_rule = (
+                f"\n- <gorsel_analizi> bloğunda `{v_real_name}` görselinin içinde okunabilir bir yazı bulunmadığı tespit edilmiştir; "
+                "görsel hakkında ASLA metin uydurma ve görselde okunabilir yazı bulunmadığını açıkça belirt."
+            )
+
+    sections.append(audit_rules.replace("</zorunlu_denetim>", f"{vision_rule}\n</zorunlu_denetim>"))
+    sections.append("Yanıt:")
+    user_prompt = "\n\n".join(sections)
 
     messages.append({"role": "user", "content": user_prompt})
     return messages
 
 
+def _check_pure_sql_guard(
+    context_chunks: list[dict],
+    sql_results: Optional[list[dict]],
+    vision_result: Optional[dict],
+) -> Optional[str]:
+    """
+    Sorgu yalnızca PostgreSQL veritabanına yönlendirildiğinde (doküman veya görsel kanıtı yokken)
+    SQL hatası oluştuysa veya 0 satır döndüyse LLM'in sohbet geçmişine bakıp hayali sayı (halüsinasyon)
+    üretmesini fiziksel olarak engeller.
+    """
+    if context_chunks or vision_result or not sql_results:
+        return None
+    ok_items = [r for r in sql_results if r.get("ok")]
+    if not ok_items:
+        err_detail = sql_results[0].get("error", "Bilinmeyen SQL hatası")
+        return (
+            f"Şirket veritabanı sorgusu çalıştırılırken şema/sorgu hatası oluştuğu için doğrulanmış veri çekilemedi "
+            f"(`{err_detail}`). Halüsinasyon (uydurma rakam) üretilmemesi amacıyla yanıt durduruldu."
+        )
+    total_rows = sum(len(r.get("rows") or []) for r in ok_items)
+    if total_rows == 0:
+        return "Şirket PostgreSQL veritabanında bu koşulu sağlayan herhangi bir kayıt bulunamadı (0 satır döndü) [PostgreSQL]."
+    return None
+
+
 def generate_answer(
     question: str,
     context_chunks: list[dict],
-    chat_history: Optional[list[dict]] = None
+    chat_history: Optional[list[dict]] = None,
+    sql_results: Optional[list[dict]] = None,
+    vision_result: Optional[dict] = None,
 ) -> str:
-    """Reranker'dan gelen en alakalı parçaları ve instruction.txt talimatlarını kullanarak yanıt üretir."""
-    if not context_chunks:
+    """Reranker parçalarını, PostgreSQL Text-to-SQL sonuçlarını ve/veya Vision LLM çıktısını kullanarak yanıt üretir."""
+    if not context_chunks and not sql_results and not vision_result:
         return "Veritabanında bu soruyla eşleşen bir doküman parçası bulunamadı."
 
-    messages = _build_messages(question, context_chunks, chat_history)
+    sql_guard_msg = _check_pure_sql_guard(context_chunks, sql_results, vision_result)
+    if sql_guard_msg is not None:
+        return sql_guard_msg
+
+    messages = _build_messages(
+        question,
+        context_chunks,
+        chat_history,
+        sql_results=sql_results,
+        vision_result=vision_result,
+    )
     try:
         response = ollama.chat(
             model=settings.OLLAMA_MODEL,
@@ -270,14 +407,27 @@ def generate_answer(
 def stream_answer(
     question: str,
     context_chunks: list[dict],
-    chat_history: Optional[list[dict]] = None
+    chat_history: Optional[list[dict]] = None,
+    sql_results: Optional[list[dict]] = None,
+    vision_result: Optional[dict] = None,
 ) -> Iterator[str]:
     """instruction.txt talimatlarına göre yanıtı kelime kelime (streaming) üretir."""
-    if not context_chunks:
+    if not context_chunks and not sql_results and not vision_result:
         yield "Veritabanında bu soruyla eşleşen bir doküman parçası bulunamadı."
         return
 
-    messages = _build_messages(question, context_chunks, chat_history)
+    sql_guard_msg = _check_pure_sql_guard(context_chunks, sql_results, vision_result)
+    if sql_guard_msg is not None:
+        yield sql_guard_msg
+        return
+
+    messages = _build_messages(
+        question,
+        context_chunks,
+        chat_history,
+        sql_results=sql_results,
+        vision_result=vision_result,
+    )
     stream = ollama.chat(
         model=settings.OLLAMA_MODEL,
         messages=messages,

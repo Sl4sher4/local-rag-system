@@ -1,17 +1,28 @@
 import io
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from app.core.config import settings
 from app.core.error_logger import log_error, read_error_log
+from app.db.postgres import CompanyPostgresDB, validate_readonly_sql
+from app.db.text_to_sql import _normalize_view_references, run_text_to_sql
+from app.retrieval.tool_router import route_question_with_tools
 from app.generation.llm import (
     DEFAULT_FALLBACK_INSTRUCTION,
     _build_messages,
+    generate_answer,
     load_system_instruction,
     sanitize_prompt_injection,
+    stream_answer,
+)
+from app.generation.relation_checker import (
+    DEFAULT_FALLBACK_RELATION_INSTRUCTION,
+    analyze_question_relation,
+    load_relation_instruction,
 )
 import zipfile
 import pandas as pd
@@ -23,17 +34,31 @@ from app.ingestion.multi_loader import (
     html_to_structured_pages,
     load_any_document,
 )
+from app.ingestion.vision_llm import (
+    DEFAULT_FALLBACK_VISION_INSTRUCTION,
+    _parse_vision_response,
+    load_vision_instruction,
+)
 from app.retrieval.agentic import is_stub_or_index_chunk, needs_agentic_review
 from app.retrieval.page_renderer import render_highlighted_page
 from app.retrieval.vector_store import LocalVectorStore
 from app.main import (
+    ChatTurn,
     InstructionUpdateRequest,
     QueryRequest,
+    acknowledge_query_job,
     ask_question,
+    ask_question_async,
     ask_question_stream,
     fast_split_query,
     get_instruction,
-     update_instruction,
+    get_latest_query_job,
+    get_query_job_status,
+    get_relation_instruction,
+    get_vision_instruction,
+    update_instruction,
+    update_relation_instruction,
+    update_vision_instruction,
     upload_document,
 )
 from fastapi import UploadFile
@@ -190,12 +215,12 @@ class TestRAGPipelineFixes(unittest.TestCase):
                 up_res = upload_document(file=fake_file)
                 self.assertEqual(up_res["filename"], "test.pdf")
 
-                ask_res = ask_question(QueryRequest(question="Temiz Türkçe soru nedir?"))
+                ask_res = ask_question(QueryRequest(question="Temiz Türkçe soru nedir?", use_tool_router=False))
                 # Reranker'a parantezli İngilizce terimler DEĞİL, saf Türkçe soru gitmeli
                 self.assertEqual(rerank_seen_queries[-1], "Temiz Türkçe soru nedir?")
                 self.assertEqual(ask_res["sources"][0]["metadata"]["source"], "test.pdf")
 
-                stream_res = ask_question_stream(QueryRequest(question="Temiz Türkçe soru nedir?"))
+                stream_res = ask_question_stream(QueryRequest(question="Temiz Türkçe soru nedir?", use_tool_router=False))
                 self.assertIn("application/x-ndjson", stream_res.media_type)
         finally:
             mem_store.close()
@@ -580,7 +605,7 @@ class TestRAGPipelineFixes(unittest.TestCase):
                 ),
                 patch("app.main.generate_answer", return_value="Gizlilik, Bütünlük ve Erişilebilirlik [sec.pdf, Sayfa 410]."),
             ):
-                res = ask_question(QueryRequest(question="CIA ilkeleri nedir?", use_parent_context=False))
+                res = ask_question(QueryRequest(question="CIA ilkeleri nedir?", use_parent_context=False, use_tool_router=False))
                 self.assertTrue(res["agentic"]["triggered_rescue"])
                 self.assertGreaterEqual(res["agentic"]["rescued_chunks_count"], 1)
                 # Kurtarılan gerçek içerik parçası (Sayfa 410) 1. sıraya yerleşmeli
@@ -588,6 +613,465 @@ class TestRAGPipelineFixes(unittest.TestCase):
                 self.assertTrue(res["sources"][0]["metadata"].get("rescued_by_agent"))
         finally:
             mem_store.close()
+
+    def test_readonly_sql_validator_blocks_mutations_and_injections(self):
+        valid_select = validate_readonly_sql("```sql\nSELECT urun_adi, birim_satis_fiyati FROM urunler LIMIT 5;\n```")
+        self.assertEqual(valid_select, "SELECT urun_adi, birim_satis_fiyati FROM urunler LIMIT 5")
+
+        valid_cte = validate_readonly_sql(
+            "WITH en_iyi AS (SELECT calisan_id, SUM(net_kar) AS kar FROM ticari_hareketler GROUP BY calisan_id) "
+            "SELECT * FROM en_iyi ORDER BY kar DESC LIMIT 3;"
+        )
+        self.assertTrue(valid_cte.startswith("WITH en_iyi"))
+
+        # String sabiti içindeki noktalı virgül veya 'delete' kelimesi yanlış pozitif üretmemeli
+        valid_literal = validate_readonly_sql("SELECT unvan FROM cariler WHERE unvan != 'Test; delete A.Ş.';")
+        self.assertIn("'Test; delete A.Ş.'", valid_literal)
+
+        unsafe_queries = [
+            "DROP TABLE urunler;",
+            "DELETE FROM ticari_hareketler WHERE yil = 2026;",
+            "UPDATE calisanlar SET aylik_maas = 999999;",
+            "INSERT INTO urunler (urun_kodu, urun_adi) VALUES ('X', 'Y');",
+            "SELECT * FROM urunler; DROP TABLE cariler;",
+            "SELECT * INTO kopya_tablo FROM urunler;",
+            "SELECT * FROM calisanlar FOR UPDATE;",
+            "SELECT pg_sleep(10);",
+        ]
+        for bad_sql in unsafe_queries:
+            with self.assertRaises(ValueError, msg=f"Güvensiz sorgu engellenmeliydi: {bad_sql}"):
+                validate_readonly_sql(bad_sql)
+
+    def test_postgresql_company_dataset_meets_all_business_specs(self):
+        with tempfile.TemporaryDirectory(prefix="local_rag_pg_") as tmp_pg:
+            db = CompanyPostgresDB(database_url=None, data_dir=tmp_pg)
+            try:
+                stats = db.ensure_initialized_and_seeded(force_reseed=False)
+                self.assertIn("PostgreSQL", stats["pg_version"])
+                self.assertEqual(stats["urun_sayisi"], 100)
+                self.assertEqual(stats["cari_sayisi"], 500)
+                self.assertGreaterEqual(stats["calisan_sayisi"], 20)
+                self.assertGreaterEqual(stats["satisci_sayisi"], 10)
+                self.assertEqual(stats["aktif_ay_sayisi"], 12)
+                self.assertGreaterEqual(stats["aylik_min_hareket"], 1000)
+                self.assertEqual(stats["performans_yillari"], "2022-2026")
+                self.assertEqual(stats["performans_kayit_sayisi"], stats["satisci_sayisi"] * 5)
+                self.assertGreater(stats["muhasebe_kayit_sayisi"], 1000)
+
+                # Ürünlerin tamamı alış fiyatının üzerine kâr koyarak satılmalı
+                margin_chk = db.execute_readonly_query(
+                    "SELECT COUNT(*) AS hatali FROM urunler WHERE birim_satis_fiyati <= birim_alis_fiyati"
+                )
+                self.assertEqual(margin_chk["rows"][0]["hatali"], 0)
+
+                # 2026 satışçı performans tablosu, 2026 ticari_hareketler toplamıyla kuruşu kuruşuna tutmalı
+                reconcile = db.execute_readonly_query(
+                    """
+                    SELECT COUNT(*) AS tutarsiz
+                    FROM satisci_performans sp
+                    JOIN (
+                        SELECT calisan_id, ROUND(SUM(toplam_tutar), 2) AS ciro, ROUND(SUM(net_kar), 2) AS kar
+                        FROM ticari_hareketler
+                        WHERE yil = 2026 AND islem_tipi = 'Satış'
+                        GROUP BY calisan_id
+                    ) th ON th.calisan_id = sp.calisan_id
+                    WHERE sp.yil = 2026
+                      AND (ABS(sp.gerceklesen_ciro - th.ciro) > 0.01 OR ABS(sp.kazandirilan_net_kar - th.kar) > 0.01)
+                    """
+                )
+                self.assertEqual(reconcile["rows"][0]["tutarsiz"], 0)
+
+                # information_schema üzerinden PK, 6 adet FK ve 4 adet hazır SQL View doğrulanmalı
+                schema_meta = db.get_detailed_schema_metadata()
+                self.assertEqual(len(schema_meta["tables"]), 6)
+                self.assertEqual(len(schema_meta["relationships"]), 6)
+                self.assertEqual(len(schema_meta["views"]), 4)
+                pk_cols = {
+                    tbl["name"]: [c["column_name"] for c in tbl["columns"] if c["is_pk"]]
+                    for tbl in schema_meta["tables"]
+                }
+                self.assertEqual(pk_cols["urunler"], ["urun_id"])
+                self.assertEqual(pk_cols["cariler"], ["cari_id"])
+                self.assertEqual(pk_cols["calisanlar"], ["calisan_id"])
+                self.assertEqual(pk_cols["ticari_hareketler"], ["hareket_id"])
+                self.assertEqual(pk_cols["muhasebe_kayitlari"], ["kayit_id"])
+                self.assertEqual(pk_cols["satisci_performans"], ["performans_id"])
+            finally:
+                db.close()
+
+    def test_function_calling_router_rag_postgres_and_hybrid_modes(self):
+        # 1. Yalnızca RAG aracı çağrıldığında
+        with patch(
+            "app.retrieval.tool_router.ollama.chat",
+            return_value={
+                "message": {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "function": {
+                                "name": "search_rag_documents",
+                                "arguments": {"rag_query": "TPS ve DSS farkı nedir?", "reason": "Akademik kitap sorusu"},
+                            }
+                        }
+                    ],
+                }
+            },
+        ):
+            r1 = route_question_with_tools("TPS ve DSS farkı nedir?", loaded_documents=["Mis Course Book.pdf"])
+            self.assertEqual(r1["route"], "rag")
+            self.assertTrue(r1["use_rag"])
+            self.assertFalse(r1["use_postgres"])
+
+        # 2. Yalnızca PostgreSQL aracı çağrıldığında
+        with patch(
+            "app.retrieval.tool_router.ollama.chat",
+            return_value={
+                "message": {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "function": {
+                                "name": "query_company_postgres",
+                                "arguments": {
+                                    "db_question": "En yüksek maaşlı 3 satışçımız kimdir?",
+                                    "reason": "Şirket çalışan ve maaş verisi",
+                                },
+                            }
+                        }
+                    ],
+                }
+            },
+        ):
+            r2 = route_question_with_tools("En yüksek maaşlı 3 satışçımız kimdir?", loaded_documents=["Mis Course Book.pdf"])
+            self.assertEqual(r2["route"], "postgres")
+            self.assertFalse(r2["use_rag"])
+            self.assertTrue(r2["use_postgres"])
+
+        # 3. Hem RAG hem PostgreSQL aynı anda çağrıldığında (Hibrit)
+        with patch(
+            "app.retrieval.tool_router.ollama.chat",
+            return_value={
+                "message": {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "function": {
+                                "name": "search_rag_documents",
+                                "arguments": {"rag_query": "Porter düşük maliyet stratejisi nedir?"},
+                            }
+                        },
+                        {
+                            "function": {
+                                "name": "query_company_postgres",
+                                "arguments": {"db_question": "Şirketimizde en çok kâr getiren ürün hangisidir?"},
+                            }
+                        },
+                    ],
+                }
+            },
+        ):
+            r3 = route_question_with_tools(
+                "Porter düşük maliyet stratejisi nedir ve şirketimizde en çok kâr getiren ürün hangisidir?",
+                loaded_documents=["Mis Course Book.pdf"],
+            )
+            self.assertEqual(r3["route"], "hybrid")
+            self.assertTrue(r3["use_rag"])
+            self.assertTrue(r3["use_postgres"])
+            self.assertEqual(len(r3["tool_calls"]), 2)
+
+    def test_text_to_sql_self_correction_and_end_to_end_postgres_route(self):
+        with tempfile.TemporaryDirectory(prefix="local_rag_t2sql_") as tmp_pg, tempfile.TemporaryDirectory() as tmp_err:
+            temp_err_file = Path(tmp_err) / "hatalar.md"
+            db = CompanyPostgresDB(database_url=None, data_dir=tmp_pg)
+            try:
+                db.ensure_initialized_and_seeded()
+
+                # İlk denemede olmayan sütun üretilsin, 2. denemede PostgreSQL hatasını görüp düzeltsin
+                llm_outputs = [
+                    {"message": {"content": '{"sql": "SELECT olmayan_sutun FROM calisanlar;", "explanation": "Hatalı deneme"}'}},
+                    {
+                        "message": {
+                            "content": '{"sql": "SELECT COUNT(*) AS satisci_sayisi FROM calisanlar WHERE satisci_mi = TRUE;", "explanation": "Aktif satışçı sayısı"}'
+                        }
+                    },
+                ]
+                with (
+                    patch.object(settings, "ERROR_LOG_FILE", str(temp_err_file)),
+                    patch("app.db.text_to_sql.ollama.chat", side_effect=llm_outputs),
+                ):
+                    sql_res = run_text_to_sql("Kaç satışçımız var?", db=db)
+                    self.assertTrue(sql_res["ok"])
+                    self.assertTrue(sql_res["retried"])
+                    self.assertEqual(sql_res["rows"][0]["satisci_sayisi"], 12)
+
+                # _build_messages hem SQL hem Doküman kanıtını aynı promptta birleştirebilmeli
+                hybrid_msgs = _build_messages(
+                    "Satışçı sayımız kaçtır ve TPS nedir?",
+                    [{"text": "TPS günlük operasyonel işlemleri kaydeder.", "metadata": {"source": "kitap.pdf", "page": 10}}],
+                    sql_results=[sql_res],
+                )
+                final_user_prompt = hybrid_msgs[-1]["content"]
+                self.assertIn("<dokuman>", final_user_prompt)
+                self.assertIn("<veritabani_sonuclari>", final_user_prompt)
+                self.assertIn('"satisci_sayisi": 12', final_user_prompt)
+            finally:
+                db.close()
+
+    def test_relation_instruction_followup_resolution_and_topic_isolation(self):
+        # 1. relation_instruction.txt diskten dinamik okunmalı ve güncellenebilmeli
+        real_rel_inst = load_relation_instruction()
+        self.assertIn("is_related", real_rel_inst)
+        self.assertIn("standalone_question", real_rel_inst)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_rel = Path(tmpdir) / "relation_instruction.txt"
+            temp_rel.write_text("Özel İlişki Talimatı", encoding="utf-8")
+            with patch.object(settings, "RELATION_INSTRUCTION_FILE", str(temp_rel)):
+                self.assertEqual(load_relation_instruction(), "Özel İlişki Talimatı")
+                update_relation_instruction(InstructionUpdateRequest(content="Güncel İlişki Kuralı"))
+                self.assertEqual(get_relation_instruction()["content"], "Güncel İlişki Kuralı")
+                temp_rel.write_text("   ", encoding="utf-8")
+                self.assertEqual(load_relation_instruction(), DEFAULT_FALLBACK_RELATION_INSTRUCTION)
+
+        # 2. Sohbet geçmişi boşken LLM çağrısı yapmadan 0 ms'de dönmeli
+        first_turn = analyze_question_relation("Stokta kaç ürün var?", chat_history=None)
+        self.assertFalse(first_turn["checked"])
+        self.assertFalse(first_turn["is_related"])
+        self.assertEqual(first_turn["standalone_question"], "Stokta kaç ürün var?")
+
+        sample_history = [
+            {"role": "user", "content": "2026'da en çok net kâr getiren satışçımız kimdir?"},
+            {"role": "assistant", "content": "En çok net kâr getiren satışçımız Zeynep Kaya'dır [PostgreSQL]."},
+        ]
+
+        # 3. İlişkili takip sorusunda zamir çözülmeli ve çözülmüş soru yönlendiriciye gitmeli
+        with patch(
+            "app.generation.relation_checker.ollama.chat",
+            return_value={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "is_related": True,
+                            "relation_type": "pronoun_resolution",
+                            "standalone_question": "Zeynep Kaya adlı satışçımızın aylık maaşı ve ev adresi nedir?",
+                            "reason": "'onun' zamiri Zeynep Kaya'ya işaret ediyor.",
+                        }
+                    )
+                }
+            },
+        ):
+            rel_yes = analyze_question_relation("Peki onun aylık maaşı ve ev adresi nedir?", chat_history=sample_history)
+            self.assertTrue(rel_yes["checked"])
+            self.assertTrue(rel_yes["is_related"])
+            self.assertIn("Zeynep Kaya", rel_yes["standalone_question"])
+
+        # 4. Bağımsız yeni konuda is_related=False dönmeli ve eski sohbet geçmişi ask_question'da izole edilmeli
+        seen_gen_histories: list = []
+
+        def spy_generate_answer(question, chunks, chat_history=None, sql_results=None, **kwargs):
+            seen_gen_histories.append(chat_history)
+            return "NAT özel IP adreslerini çevirir [ag.pdf, Sayfa 35]."
+
+        mem_store = LocalVectorStore(path=":memory:", collection_name="rel_iso_test")
+        try:
+            mem_store.upsert_chunks(
+                [{"chunk_id": "n1", "text": "NAT özel IPv4 çevirisi yapar.", "metadata": {"source": "ag.pdf", "page": 35}}],
+                [[0.5] * 1024],
+                [{"indices": [1], "values": [0.9]}],
+            )
+            with (
+                patch("app.main.vector_store", mem_store),
+                patch("app.main.embedder.encode", return_value=([[0.5] * 1024], [{"indices": [1], "values": [0.9]}])),
+                patch(
+                    "app.main.reranker.rerank",
+                    return_value=[{"id": "1", "text": "NAT özel IPv4 çevirisi yapar.", "score": 0.95, "metadata": {"source": "ag.pdf", "page": 35}}],
+                ),
+                patch("app.main.expand_queries_bilingual", return_value=[("NAT nedir?", "NAT nedir?")]),
+                patch("app.main.generate_answer", side_effect=spy_generate_answer),
+                patch(
+                    "app.generation.relation_checker.ollama.chat",
+                    return_value={
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "is_related": False,
+                                    "relation_type": "new_topic",
+                                    "standalone_question": "NAT nedir?",
+                                    "reason": "Önceki satışçı sorusundan bağımsız ağ konusu.",
+                                }
+                            )
+                        }
+                    },
+                ),
+            ):
+                out = ask_question(
+                    QueryRequest(
+                        question="NAT nedir?",
+                        chat_history=[ChatTurn(**t) for t in sample_history],
+                        use_tool_router=False,
+                        use_parent_context=False,
+                    )
+                )
+                self.assertFalse(out["relation"]["is_related"])
+                # Bağımsız soruda eski Zeynep Kaya sohbet geçmişi LLM'e GÖNDERİLMEMELİ (None olmalı)
+                self.assertIsNone(seen_gen_histories[-1])
+        finally:
+            mem_store.close()
+
+    def test_vision_llm_readable_text_gate_and_image_rendering(self):
+        # 1. vision_instruction.txt diskten dinamik okunmalı
+        real_vis_inst = load_vision_instruction()
+        self.assertIn("has_readable_text", real_vis_inst)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_vis = Path(tmpdir) / "vision_instruction.txt"
+            temp_vis.write_text("Özel Görsel Talimatı", encoding="utf-8")
+            with patch.object(settings, "VISION_INSTRUCTION_FILE", str(temp_vis)):
+                self.assertEqual(load_vision_instruction(), "Özel Görsel Talimatı")
+                update_vision_instruction(InstructionUpdateRequest(content="Yeni Görsel Kuralı"))
+                self.assertEqual(get_vision_instruction()["content"], "Yeni Görsel Kuralı")
+                temp_vis.write_text("   ", encoding="utf-8")
+                self.assertEqual(load_vision_instruction(), DEFAULT_FALLBACK_VISION_INSTRUCTION)
+
+        # 2. <think> bloğu içeren Qwen3-VL çıktısı temiz ayrıştırılmalı
+        parsed_think = _parse_vision_response(
+            '<think>Defterdeki el yazısını inceliyorum...</think>\n'
+            '{"has_readable_text": true, "content_type": "handwriting", '
+            '"extracted_markdown": "### Cloud Computing\\n(bulut bilişim)", "visual_summary": "El yazısı ders notu"}'
+        )
+        self.assertTrue(parsed_think["has_readable_text"])
+        self.assertIn("(bulut bilişim)", parsed_think["extracted_markdown"])
+
+        # 3. Görsel yükleme: okunabilir yazı yoksa ValueError vermeli, yazı varsa çıkartmalı ve PNG önizleme üretmeli
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            doc_img = pymupdf.open()
+            pg = doc_img.new_page(width=320, height=180)
+            pg.insert_text((30, 70), "IoT akilli saat verisi", fontsize=16)
+            sample_png = doc_img[0].get_pixmap(dpi=96).tobytes("png")
+            doc_img.close()
+
+            img_file = tmp_path / "defter_notu.png"
+            img_file.write_bytes(sample_png)
+
+            with patch(
+                "app.ingestion.multi_loader.analyze_image_with_vision_llm",
+                return_value={
+                    "has_readable_text": False,
+                    "content_type": "no_text",
+                    "extracted_markdown": "",
+                    "visual_summary": "Manzara fotoğrafı, yazı yok.",
+                    "model": "qwen3-vl:4b",
+                },
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    load_any_document(str(img_file))
+                self.assertIn("okunabilir bir yazı", str(ctx.exception))
+
+            with patch(
+                "app.ingestion.multi_loader.analyze_image_with_vision_llm",
+                return_value={
+                    "has_readable_text": True,
+                    "content_type": "handwriting",
+                    "extracted_markdown": "### Technology\n- IoT -> akıllı saat (bulut bilişim)",
+                    "visual_summary": "El yazısı MIS ders notu.",
+                    "model": "qwen3-vl:4b",
+                },
+            ):
+                pages = load_any_document(str(img_file))
+                self.assertEqual(len(pages), 1)
+                self.assertTrue(pages[0]["vision_llm"])
+                self.assertIn("akıllı saat", pages[0]["text"])
+
+            # Görsel önizleyicide saklanan .png dosyası da PNG baytlarına çevrilebilmeli
+            with patch.object(settings, "DOCS_DIR", str(tmp_path)):
+                png_out, res_pg, _ = render_highlighted_page("defter_notu.png", 1, "IoT akilli")
+                self.assertTrue(png_out.startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertEqual(res_pg, 1)
+
+        # 4. Doğrudan soruya eklenen yazısız görselde LLM promptuna okunabilir_yazi="hayir" kilidi eklenmeli
+        no_txt_msgs = _build_messages(
+            "Bu resimde ne yazıyor?",
+            [],
+            vision_result={
+                "filename": "manzara.jpg",
+                "has_readable_text": False,
+                "extracted_markdown": "",
+                "visual_summary": "Yazısız doğa fotoğrafı.",
+            },
+        )
+        self.assertIn('okunabilir_yazi="hayir"', no_txt_msgs[-1]["content"])
+        self.assertIn("okunabilir yazı bulunmadığını", no_txt_msgs[-1]["content"])
+
+    def test_async_background_query_job_and_notification_ack(self):
+        mem_store = LocalVectorStore(path=":memory:", collection_name="async_job_test")
+        try:
+            mem_store.upsert_chunks(
+                [{"chunk_id": "a1", "text": "Mayın tarlasında beklerken arka plan araması çalışır.", "metadata": {"source": "rehber.pdf", "page": 1}}],
+                [[0.3] * 1024],
+                [{"indices": [2], "values": [0.8]}],
+            )
+            with (
+                patch("app.main.vector_store", mem_store),
+                patch("app.main.embedder.encode", return_value=([[0.3] * 1024], [{"indices": [2], "values": [0.8]}])),
+                patch(
+                    "app.main.reranker.rerank",
+                    return_value=[{"id": "1", "text": "Mayın tarlasında beklerken arka plan araması çalışır.", "score": 0.94, "metadata": {"source": "rehber.pdf", "page": 1}}],
+                ),
+                patch("app.main.expand_queries_bilingual", return_value=[("Arka plan araması nedir?", "Arka plan araması nedir?")]),
+                patch("app.main.stream_answer", return_value=iter(["Arka ", "plan ", "yanıtı ", "hazır [rehber.pdf, Sayfa 1]."])),
+            ):
+                launch = ask_question_async(
+                    QueryRequest(question="Arka plan araması nedir?", use_tool_router=False, use_parent_context=False)
+                )
+                job_id = launch["job_id"]
+                self.assertTrue(job_id)
+
+                for _ in range(40):
+                    state = get_query_job_status(job_id)
+                    if state["status"] in ("done", "error"):
+                        break
+                    time.sleep(0.05)
+
+                final_state = get_latest_query_job()
+                self.assertEqual(final_state["job_id"], job_id)
+                self.assertEqual(final_state["status"], "done")
+                self.assertEqual(final_state["percent"], 100)
+                self.assertIn("Arka plan yanıtı hazır", final_state["answer"])
+                self.assertFalse(final_state["notified"])
+
+                acknowledge_query_job(job_id)
+                after_ack = get_query_job_status(job_id)
+                self.assertTrue(after_ack["notified"])
+        finally:
+            mem_store.close()
+
+    def test_sql_view_prefix_healer_and_zero_hallucination_guard(self):
+        # 1. vw_ ön eki unutulan görünüm adları otomatik onarılmalı
+        raw_sql = "SELECT yil, gerceklesen_ciro FROM satisci_5_yillik_performans WHERE satisci_adi ILIKE '%Zeynep%'"
+        healed = _normalize_view_references(raw_sql)
+        self.assertIn("FROM vw_satisci_5_yillik_performans", healed)
+
+        # 2. SQL başarısız olduğunda veya 0 satır döndüğünde ollama.chat HİÇ çağrılmamalı (sıfır sayı halüsinasyonu)
+        with patch("app.generation.llm.ollama.chat") as mock_chat:
+            failed_ans = generate_answer(
+                "Zeynep Kaya'nın 5 yıllık cirosu nedir?",
+                context_chunks=[],
+                chat_history=[{"role": "assistant", "content": "Zeynep Kaya 15.822.742 TL kazandı."}],
+                sql_results=[{"ok": False, "error": "UndefinedTable"}],
+            )
+            self.assertIn("Halüsinasyon", failed_ans)
+            mock_chat.assert_not_called()
+
+            empty_stream = "".join(
+                stream_answer(
+                    "Olmayan çalışan maaşı nedir?",
+                    context_chunks=[],
+                    sql_results=[{"ok": True, "rows": [], "row_count": 0}],
+                )
+            )
+            self.assertIn("0 satır döndü", empty_stream)
+            mock_chat.assert_not_called()
 
 
 if __name__ == "__main__":
