@@ -1,15 +1,26 @@
 import io
 import json
+import math
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import openpyxl
+from app.bi.chart_builder import build_altair_bi_chart, prepare_bi_dataframe_and_spec
 from app.core.config import settings
 from app.core.error_logger import log_error, read_error_log
+from app.core.vram_manager import prepare_vram_for_vision, release_vision_vram_for_text_llm
+from app.db.chat_store import PersistentChatStore
 from app.db.postgres import CompanyPostgresDB, validate_readonly_sql
 from app.db.text_to_sql import _normalize_view_references, run_text_to_sql
+from app.export.report_exporter import (
+    export_answer_to_markdown,
+    export_answer_to_pdf_bytes,
+    export_sql_results_to_excel_bytes,
+)
+from app.retrieval.semantic_cache import SemanticQueryCache
 from app.retrieval.tool_router import route_question_with_tools
 from app.generation.llm import (
     DEFAULT_FALLBACK_INSTRUCTION,
@@ -62,6 +73,7 @@ from app.main import (
     upload_document,
 )
 from fastapi import UploadFile
+import eval_golden
 import eval_prompt
 
 
@@ -1072,6 +1084,163 @@ class TestRAGPipelineFixes(unittest.TestCase):
             )
             self.assertIn("0 satır döndü", empty_stream)
             mock_chat.assert_not_called()
+
+    def test_semantic_cache_hit_scope_isolation_and_vram_swap(self):
+        # 1. >=0.96 kosinüs benzerliğinde isabet, farklı source_filter kapsamında izolasyon ve temizleme
+        cache = SemanticQueryCache(threshold=0.96, max_size=10)
+
+        def fake_varied_encode(texts: list[str]):
+            vecs = []
+            for t in texts:
+                if "veri ambarı" in t.lower():
+                    offset = 0.004 if "nedir" in t.lower() else 0.008
+                    vecs.append([math.sin(i * 0.15) + offset for i in range(64)])
+                else:
+                    vecs.append([math.cos(i * 0.4) for i in range(64)])
+            return vecs, [{"indices": [1], "values": [1.0]} for _ in texts]
+
+        s_global = cache.build_scope_key(None, True, True)
+        s_filtered = cache.build_scope_key("kitap.pdf", True, True)
+
+        cache.store(
+            "Veri ambarı nedir?",
+            scope_key=s_global,
+            payload={"answer": "Veri ambarı tarihsel karar destek veritabanıdır [kitap.pdf, Sayfa 264]."},
+            encode_fn=fake_varied_encode,
+        )
+        hit = cache.lookup("Veri ambarı ne işe yarar?", scope_key=s_global, encode_fn=fake_varied_encode)
+        self.assertIsNotNone(hit)
+        self.assertTrue(hit["cache_meta"]["hit"])
+        self.assertGreaterEqual(hit["cache_meta"]["similarity"], 0.96)
+
+        # Farklı doküman filtresinde sızıntı olmamalı
+        self.assertIsNone(cache.lookup("Veri ambarı nedir?", scope_key=s_filtered, encode_fn=fake_varied_encode))
+        # İlgisiz soruda isabet olmamalı
+        self.assertIsNone(cache.lookup("En yüksek maaşlı satışçı kimdir?", scope_key=s_global, encode_fn=fake_varied_encode))
+
+        # 2. RTX 4060 VRAM otomatik geçiş yöneticisi: qwen2.5:7b yüklüyse Vision öncesi boşaltmalı
+        with (
+            patch("app.core.vram_manager.get_loaded_ollama_models", return_value=[{"name": "qwen2.5:7b", "vram_mb": 4800.0, "total_mb": 4800.0}]),
+            patch("app.core.vram_manager.ollama.generate") as mock_gen,
+        ):
+            swap_res = prepare_vram_for_vision(unload_text_llm=True)
+            self.assertTrue(swap_res["swapped"])
+            self.assertEqual(swap_res["unloaded_model"], settings.OLLAMA_MODEL)
+            mock_gen.assert_called_once()
+
+            rel_ok = release_vision_vram_for_text_llm()
+            self.assertTrue(rel_ok)
+            self.assertEqual(mock_gen.call_count, 2)
+
+    def test_bi_text_to_chart_and_pdf_excel_markdown_exporters(self):
+        # 1. Zaman serisi (yil) -> 'line' önerisi ve ID sütununun (calisan_id) metriklerden dışlanması
+        rows_ts = [
+            {"calisan_id": 2, "yil": 2024, "gerceklesen_ciro": 54820168.73, "kazanilan_prim": 223201.53},
+            {"calisan_id": 2, "yil": 2025, "gerceklesen_ciro": 63018169.44, "kazanilan_prim": 252633.18},
+            {"calisan_id": 2, "yil": 2026, "gerceklesen_ciro": 68353142.30, "kazanilan_prim": 553795.98},
+        ]
+        spec_ts = prepare_bi_dataframe_and_spec(rows_ts, question="Zeynep Kaya 3 yıllık ciro ve prim trendi")
+        self.assertIsNotNone(spec_ts)
+        self.assertEqual(spec_ts["x_col"], "yil")
+        self.assertEqual(spec_ts["recommended_type"], "line")
+        self.assertNotIn("calisan_id", spec_ts["metric_cols"])
+        self.assertIn("gerceklesen_ciro", spec_ts["metric_cols"])
+
+        for c_mode in ("line", "bar", "donut"):
+            chart = build_altair_bi_chart(spec_ts, chart_type=c_mode, selected_metrics=["gerceklesen_ciro", "kazanilan_prim"])
+            self.assertIsInstance(chart.to_dict(), dict)
+
+        # 2. Yıl + Ay birlikte geldiğinde 'donem' (2026-01) sentezlenmeli
+        rows_monthly = [
+            {"yil": 2026, "ay": 1, "toplam_net_kar": 1200000.0},
+            {"yil": 2026, "ay": 2, "toplam_net_kar": 1450000.0},
+        ]
+        spec_m = prepare_bi_dataframe_and_spec(rows_monthly)
+        self.assertEqual(spec_m["x_col"], "donem")
+        self.assertEqual(list(spec_m["df"]["donem"]), ["2026-01", "2026-02"])
+
+        # 3. PDF, Excel (.xlsx) ve Markdown rapor dışa aktarıcılar geçerli çıktı üretmeli
+        sample_ask_data = {
+            "question": "Zeynep Kaya'nın son 3 yıllık cirosu nedir?",
+            "effective_question": "Zeynep Kaya adlı satışçının 2024-2026 gerçekleşen ciro ve primi nedir?",
+            "answer": "Zeynep Kaya 2026 yılında 68.353.142,30 TL ciro gerçekleştirmiştir [PostgreSQL].",
+            "router": {"badge": "🗄️ Şirket Veritabanı (PostgreSQL)"},
+            "sql_results": [{"ok": True, "sql": "SELECT * FROM vw_satisci_5_yillik_performans", "row_count": 3, "rows": rows_ts}],
+            "sources": [{"text": "Örnek doküman kanıt metni.", "score": 0.912, "metadata": {"source": "rehber.pdf", "page": 12}}],
+        }
+        pdf_bytes = export_answer_to_pdf_bytes(sample_ask_data)
+        self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+        pdf_doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        self.assertGreaterEqual(len(pdf_doc), 1)
+        self.assertIn("Zeynep Kaya", pdf_doc[0].get_text())
+        pdf_doc.close()
+
+        xlsx_bytes = export_sql_results_to_excel_bytes(sample_ask_data)
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
+        self.assertIn("Sorgu_Ozeti", wb.sheetnames)
+        self.assertIn("SQL_Tablo_1", wb.sheetnames)
+        self.assertEqual(wb["SQL_Tablo_1"].max_row, 4)  # 1 başlık + 3 veri satırı
+
+        md_report = export_answer_to_markdown(sample_ask_data)
+        self.assertIn("68.353.142,30 TL", md_report)
+        self.assertIn("vw_satisci_5_yillik_performans", md_report)
+
+    def test_persistent_postgresql_chat_sessions_without_polluting_public_schema(self):
+        with tempfile.TemporaryDirectory(prefix="local_rag_chat_pg_") as tmp_pg:
+            db = CompanyPostgresDB(database_url=None, data_dir=tmp_pg)
+            try:
+                db.ensure_initialized_and_seeded()
+                store = PersistentChatStore(db=db)
+
+                created = store.create_session(session_id="oturum_test_01")
+                self.assertEqual(created["title"], "Yeni Sohbet")
+
+                store.append_turn(
+                    session_id="oturum_test_01",
+                    question="2026 yılında en çok net kâr getiren satışçımız kimdir?",
+                    answer="Zeynep Kaya 15.822.742,30 TL net kâr ile 1. sıradadır [PostgreSQL].",
+                    metadata={"router": {"route": "postgres"}, "sql_results": [{"ok": True, "row_count": 1, "rows": [{"ad": "Zeynep Kaya"}]}]},
+                )
+                store.append_turn(
+                    session_id="oturum_test_01",
+                    question="Onun aylık maaşı kaç TL?",
+                    answer="Aylık maaşı 81.000 TL'dir [PostgreSQL].",
+                    metadata={"router": {"route": "postgres"}},
+                )
+
+                loaded = store.get_session("oturum_test_01")
+                self.assertIsNotNone(loaded)
+                self.assertEqual(loaded["turn_count"], 2)
+                self.assertEqual(loaded["message_count"], 4)
+                # İlk sorudan otomatik başlık atanmış olmalı
+                self.assertIn("2026 yılında", loaded["title"])
+                self.assertEqual(len(loaded["chat_history"]), 4)
+                self.assertIsNotNone(loaded["last_ask_data"])
+
+                # 'public' şemasındaki 6 kurumsal tablo sayısı kesinlikle kirlenmemeli (app_meta altında tutulmalı)
+                public_meta = db.get_detailed_schema_metadata()
+                self.assertEqual(len(public_meta["tables"]), 6)
+
+                self.assertTrue(store.rename_session("oturum_test_01", "2026 Satış Liderleri Analizi"))
+                sessions = store.list_sessions()
+                self.assertEqual(sessions[0]["title"], "2026 Satış Liderleri Analizi")
+
+                self.assertTrue(store.delete_session("oturum_test_01"))
+                self.assertIsNone(store.get_session("oturum_test_01"))
+
+                # Aynı gömülü PostgreSQL örneği üzerinde 32 senaryoluk Altın Veri Seti hızlı regresyon paketini doğrula
+                bench_json = Path(tmp_pg) / "golden_out.json"
+                golden_report = eval_golden.run_golden_benchmark(
+                    live_llm=False,
+                    db=db,
+                    output_json_path=bench_json,
+                )
+                self.assertEqual(golden_report["total_scenarios"], 32)
+                self.assertEqual(golden_report["passed_scenarios"], 32)
+                self.assertEqual(golden_report["overall_accuracy_percent"], 100.0)
+                self.assertTrue(bench_json.exists())
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

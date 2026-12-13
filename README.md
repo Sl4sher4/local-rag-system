@@ -11,7 +11,11 @@ Designed to eliminate hallucinations on large, multi-format corpora (PDF, scanne
 - **Vision LLM Handwriting & Image Gate (`qwen3-vl:4b-instruct`):** Direct `.jpg/.png/.webp` ingestion and inline query attachments governed by `vision_instruction.txt` (verifies `has_readable_text` before transcribing bilingual Turkish/English handwriting, tables, and diagrams).
 - **Follow-up Question Relation Analyzer (`relation_instruction.txt`):** Classifies multi-turn queries as related follow-ups (resolving pronouns into standalone questions) or independent topic switches (isolating prior chat history to prevent context contamination).
 - **Hybrid Dense + Sparse Search, Corrective Agentic RAG & Visual Grounding:** `BAAI/bge-m3` + Qdrant RRF + `bge-reranker-v2-m3`, autonomous 2nd-pass query reformulation, and one-click original PDF/image rendering with yellow evidence highlights.
-- **Security, Zero-Hallucination SQL Circuit Breaker & Automated Evaluation:** Read-only SQL AST/token firewall + `_check_pure_sql_guard` (physically blocks LLM number hallucination when SQL fails or returns 0 rows), background async search worker (`/ask/async`) with live Minesweeper notifications, two-layer Prompt Injection defense, SSRF / Path Traversal guards, 22 unit/integration tests, and an 8-scenario prompt benchmark (`eval_prompt.py`).
+- **Enterprise BI Visualization, Persistent PostgreSQL Sessions & Semantic Cache:**
+  - **Automatic Text-to-Chart BI (`app/bi/chart_builder.py`):** Detects time-series and categorical SQL outputs to render interactive **Altair** Line, Bar, and Donut charts with KPI summary cards and one-click **PDF / Excel (`.xlsx`) / Markdown** report downloads.
+  - **Persistent Multi-Session Chat (`app/db/chat_store.py`):** Stores multi-turn conversation history and evidence metadata inside PostgreSQL (`app_meta` schema) so sessions survive browser refreshes and restarts without polluting the commercial `public` schema.
+  - **Semantic Cache & Dynamic RTX 4060 VRAM Swap (`app/retrieval/semantic_cache.py`, `app/core/vram_manager.py`):** Cosine similarity (`>= 0.96`) BGE-M3 semantic cache with automatic invalidation on document/DB updates, plus automatic `keep_alive=0` VRAM handoff between `qwen3-vl:4b-instruct` and `qwen2.5:7b`.
+- **Security, Zero-Hallucination SQL Circuit Breaker & 32-Scenario Golden Benchmark:** Read-only SQL AST/token firewall + `_check_pure_sql_guard`, background async search worker (`/ask/async`) with live Minesweeper notifications, two-layer Prompt Injection defense, SSRF / Path Traversal guards, 25 unit/integration tests, an 8-scenario prompt benchmark (`eval_prompt.py`), and a **32-scenario RAGAS & PostgreSQL Golden Dataset suite (`eval_golden.py`)**.
 
 ---
 
@@ -40,6 +44,12 @@ Designed to eliminate hallucinations on large, multi-format corpora (PDF, scanne
   - Çok turlu sohbette yeni sorunun önceki turlarla bağlantılı olup olmadığını analiz eder; ilişkiliyse zamirleri çözer, bağımsız yeni konuysa eski sohbet bağlamını izole eder.
 - **⚡ Arka Plan Asenkron Sorgu İşçisi & Mayın Tarlası Canlı Bildirimi (`/ask/async`, `app/ui_notifier.py`):**
   - Uzun hibrit aramalar çalışırken sekme değiştirilse bile sorgu arka planda kesintisiz devam eder; Mayın Tarlası sayfasında oyunu sıfırlamadan canlı ilerleme çubuğu ve sesli/görsel bildirim sunar.
+- **📊 Otomatik İş Zekası Grafikleri (Text-to-Chart) & Tek Tıkla Rapor İndirme (`app/bi/`, `app/export/`):**
+  - PostgreSQL sorgularından dönen yıllık/aylık ve kategorik tabloları algılayarak otomatik interaktif **Altair** çizgi, sütun ve pasta (donut) grafikleri ile KPI özetleri üretir; yanıtları kanıtlarıyla **PDF**, **Excel (`.xlsx`)** ve **Markdown** olarak dışa aktarır.
+- **💬 PostgreSQL Kalıcı Çoklu Sohbet Oturumları (`app/db/chat_store.py`):**
+  - Konuşma geçmişini ayrı `app_meta` şemasında kalıcı olarak saklar; tarayıcı kapatılıp açılsa bile sol menüden eski oturumlara ve grafik/kaynak kanıtlarına geri dönülebilir.
+- **🚀 Anlamsal Önbellek (`>=0.96`) & RTX 4060 Dinamik VRAM Yönetimi (`semantic_cache.py`, `vram_manager.py`):**
+  - BGE-M3 kosinüs benzerliği `>=0.96` olan tekrarlı soruları milisaniyede önbellekten döndürür; `qwen3-vl:4b-instruct` ile `qwen2.5:7b` arasında 8 GB VRAM geçişini otomatik yönetir.
 - **🛡️ Güvenlik & Otomatik Değerlendirme (Benchmark):**
   - **Çift Katmanlı Prompt Injection Kalkanı:** Girdi dezenfeksiyonu + `<zorunlu_denetim>` *Sandwich Defense* mimarisi ve yüklemelerde *Path Traversal* koruması.
   - **Çok Formatlı Yükleme:** PDF, DOCX, PPTX, XLSX, CSV, Markdown, TXT ve canlı Web URL ayrıştırma.
@@ -113,8 +123,12 @@ python -u run.py
 
 ### Test ve Prompt Benchmark Araçları
 ```bash
-# 5 fazı ve güvenlik filtrelerini doğrulayan test paketini çalıştırır
-python -m unittest discover -s tests
+# 5 fazı, PostgreSQL, Vision, BI, Önbellek ve güvenlik filtrelerini doğrulayan 25 testi çalıştırır
+python -m unittest discover -s tests -v
+
+# 32 senaryoluk RAGAS & PostgreSQL Altın Veri Seti Benchmark paketini çalıştırır (--fast: hızlı regresyon)
+python eval_golden.py --fast
+python eval_golden.py
 
 # Sistem talimatını 8 zorlu halüsinasyon ve saldırı senaryosunda test eder
 python eval_prompt.py
@@ -129,13 +143,19 @@ local-rag-system/
 ├── app/
 │   ├── main.py                  # FastAPI uç noktaları, /ask/async işçisi ve RAG+SQL+Vision orkestrasyonu
 │   ├── ui_notifier.py           # Sekmeler arası arka plan arama takibi ve sesli/görsel bildirim bileşeni
+│   ├── bi/
+│   │   └── chart_builder.py     # SQL sonuçlarından otomatik Altair İş Zekası (Line/Bar/Donut) grafik üretici
 │   ├── core/
-│   │   ├── config.py            # Pydantic tabanlı model, PostgreSQL, Vision ve 16K bağlam ayarları
-│   │   └── error_logger.py      # hatalar.md canlı otomatik hata yakalama ve günlükleme katmanı
+│   │   ├── config.py            # Pydantic tabanlı model, PostgreSQL, Vision, Önbellek ve 16K bağlam ayarları
+│   │   ├── error_logger.py      # hatalar.md canlı otomatik hata yakalama ve günlükleme katmanı
+│   │   └── vram_manager.py      # RTX 4060 (8 GB VRAM) dinamik Ollama model geçiş yöneticisi
 │   ├── db/
 │   │   ├── postgres.py          # Gömülü/Harici PostgreSQL 16 motoru, PK/FK şema ve READ ONLY SQL kalkanı
 │   │   ├── company_seeder.py    # 100 ürün, 500 cari, 25 çalışan, 13.6K hareket, 5 yıllık performans üretici
-│   │   └── text_to_sql.py       # Kendi kendini düzelten (self-correcting) PostgreSQL Text-to-SQL motoru
+│   │   ├── text_to_sql.py       # Kendi kendini düzelten (self-correcting) PostgreSQL Text-to-SQL motoru
+│   │   └── chat_store.py        # PostgreSQL 'app_meta' şemasında kalıcı çoklu sohbet oturumu yöneticisi
+│   ├── export/
+│   │   └── report_exporter.py   # Tek tıkla A4 PDF, çok sayfalı Excel (.xlsx) ve Markdown rapor üretici
 │   ├── ingestion/
 │   │   ├── loader.py            # Sıfır sayfa kayıplı PDF okuyucu + Vision LLM / RapidOCR desteği
 │   │   ├── vision_llm.py        # qwen3-vl:4b-instruct okunabilir yazı kontrolü ve el yazısı okuyucu
@@ -143,6 +163,7 @@ local-rag-system/
 │   │   └── chunker.py           # Tablo/başlık koruyucu Parent-Child metin bölücü
 │   ├── retrieval/
 │   │   ├── tool_router.py       # Ollama Function Calling yönlendirici (RAG vs PostgreSQL vs Hibrit)
+│   │   ├── semantic_cache.py    # BGE-M3 kosinüs benzerliği (>=0.96) tabanlı anlamsal önbellek
 │   │   ├── embedder.py          # BAAI/bge-m3 Dense + Sparse hibrit vektör üretici
 │   │   ├── vector_store.py      # Qdrant RRF birleştirme ve komşu pencere genişletici
 │   │   ├── reranker.py          # BAAI/bge-reranker-v2-m3 Cross-Encoder puanlayıcı
@@ -155,10 +176,11 @@ local-rag-system/
 │   ├── 1_Mayin_Tarlasi.py       # Bekleme molaları için sıfır gecikmeli HTML5/JS mini oyun
 │   └── 2_Sirket_Veritabani.py   # Canlı PostgreSQL ER diyagramı, PK/FK tablo şeması ve SQL konsolu
 ├── tests/
-│   └── test_pipeline.py         # 22 kapsamlı birim ve entegrasyon testi
-├── ui.py                        # Streamlit kullanıcı arayüzü (Function Calling, SQL, Vision ve RAG izleyici)
+│   └── test_pipeline.py         # 25 kapsamlı birim ve entegrasyon testi
+├── ui.py                        # Streamlit kullanıcı arayüzü (BI grafik, kalıcı oturum, SQL, Vision ve RAG)
 ├── run.py                       # FastAPI + PostgreSQL + Qdrant + Streamlit birleşik başlatıcı
 ├── seed_company_db.py           # Kurumsal PostgreSQL veri setini başlatan/sıfırlayan CLI aracı
+├── eval_golden.py               # 32 senaryoluk RAGAS & PostgreSQL Altın Veri Seti benchmark aracı
 ├── eval_prompt.py               # Otomatik prompt değerlendirme ve kıyaslama aracı
 ├── instruction.txt              # Canlı düzenlenebilir ana sistem talimatı
 ├── relation_instruction.txt     # Bağlı soru ve zamir çözümleme talimatı

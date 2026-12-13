@@ -13,9 +13,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
+from app.core.config import settings
 from app.core.error_logger import get_error_log_path, log_error, read_error_log
+from app.core.vram_manager import get_vram_profile_status
+from app.db.chat_store import chat_store
 from app.db.postgres import company_db, validate_readonly_sql
 from app.db.text_to_sql import run_text_to_sql
+from app.export.report_exporter import (
+    export_answer_to_markdown,
+    export_answer_to_pdf_bytes,
+    export_sql_results_to_excel_bytes,
+)
 from app.ingestion.loader import load_pdf
 from app.ingestion.multi_loader import IMAGE_EXTENSIONS, SUPPORTED_EXTENSIONS, load_any_document, load_web_url
 from app.ingestion.vision_llm import (
@@ -32,6 +40,7 @@ from app.retrieval.agentic import (
 )
 from app.retrieval.embedder import embedder
 from app.retrieval.page_renderer import get_docs_dir, render_highlighted_page
+from app.retrieval.semantic_cache import semantic_cache
 from app.retrieval.tool_router import route_question_with_tools
 from app.retrieval.vector_store import vector_store
 from app.retrieval.reranker import reranker
@@ -138,6 +147,8 @@ class QueryRequest(BaseModel):
     use_tool_router: bool = True
     use_relation_check: bool = True
     use_memory: bool = True
+    use_semantic_cache: bool = True
+    session_id: Optional[str] = None
     image_base64: Optional[str] = None
     image_filename: Optional[str] = None
 
@@ -159,6 +170,37 @@ class UrlIngestRequest(BaseModel):
 class SqlPreviewRequest(BaseModel):
     sql: str
     max_rows: int = 50
+
+
+class ChatSessionCreateRequest(BaseModel):
+    title: Optional[str] = None
+    session_id: Optional[str] = None
+
+
+class ChatSessionRenameRequest(BaseModel):
+    title: str
+
+
+class ExportReportRequest(BaseModel):
+    ask_data: dict[str, Any]
+
+
+def _persist_turn_safely(request: QueryRequest, payload: dict[str, Any]) -> None:
+    """session_id verilmişse soru + yanıt + tüm meta veriyi PostgreSQL app_meta şemasına kaydeder."""
+    if not request.session_id or not request.use_memory:
+        return
+    ans = str(payload.get("answer") or "").strip()
+    if not ans:
+        return
+    try:
+        chat_store.append_turn(
+            session_id=request.session_id,
+            question=request.question,
+            answer=ans,
+            metadata=payload,
+        )
+    except Exception as exc:
+        print(f"[ChatStore Uyarı] Sohbet oturumu kaydedilemedi: {exc}", flush=True)
 
 
 def fast_split_query(question: str) -> list[str]:
@@ -443,6 +485,44 @@ def _orchestrate_query_events(request: QueryRequest):
     effective_question = relation_info.get("standalone_question") or request.question
     effective_history = raw_history_dicts if relation_info.get("is_related") else None
 
+    # --- ANLAMSAL ÖNBELLEK (SEMANTIC CACHE >= 0.96) KONTROLÜ ---
+    cache_scope = semantic_cache.build_scope_key(
+        source_filter=request.source_filter,
+        use_tool_router=request.use_tool_router,
+        use_parent_context=request.use_parent_context,
+    )
+    if request.use_semantic_cache and settings.ENABLE_SEMANTIC_CACHE and not request.image_base64:
+        cached = semantic_cache.lookup(effective_question, scope_key=cache_scope)
+        if cached is not None:
+            c_payload = cached["payload"]
+            c_meta = cached["cache_meta"]
+            yield {
+                "type": "progress",
+                "percent": 98,
+                "message": f"⚡ Anlamsal Önbellek Eşleşti (Benzerlik: %{c_meta['similarity'] * 100:.1f})!",
+            }
+            yield {
+                "type": "result",
+                "data": {
+                    "clean_queries": c_payload.get("sub_queries", []),
+                    "retrieval_queries": c_payload.get("retrieval_queries", []),
+                    "sparse_tokens_count": c_payload.get("sparse_tokens_count", 0),
+                    "raw_candidates": c_payload.get("raw_candidates", []),
+                    "sources": c_payload.get("sources", []),
+                    "history_dicts": effective_history,
+                    "agentic": c_payload.get("agentic") or {"enabled": False},
+                    "effective_question": effective_question,
+                    "relation": relation_info,
+                    "router": c_payload.get("router"),
+                    "sql_results": c_payload.get("sql_results", []),
+                    "vision": c_payload.get("vision"),
+                    "cache_hit": c_meta,
+                    "cached_answer": c_payload.get("answer", ""),
+                    "cache_scope": cache_scope,
+                },
+            }
+            return
+
     vision_info: Optional[dict] = None
     if request.image_base64:
         yield {
@@ -452,7 +532,8 @@ def _orchestrate_query_events(request: QueryRequest):
         }
         img_name = os.path.basename(request.image_filename or "eklenen_gorsel.png").strip() or "eklenen_gorsel.png"
         img_raw = base64.b64decode(request.image_base64)
-        v_res = analyze_image_with_vision_llm(img_raw, source_hint=img_name)
+        # Görselden metin çıkarıldıktan hemen sonra metin modeli (qwen2.5:7b) için 8 GB VRAM serbest bırakılır
+        v_res = analyze_image_with_vision_llm(img_raw, source_hint=img_name, release_after=True)
         vision_info = {"filename": img_name, **v_res}
 
     if request.use_tool_router:
@@ -540,6 +621,8 @@ def _orchestrate_query_events(request: QueryRequest):
     rag_data["router"] = router_info
     rag_data["sql_results"] = sql_results
     rag_data["vision"] = vision_info
+    rag_data["cache_hit"] = None
+    rag_data["cache_scope"] = cache_scope
     yield {"type": "result", "data": rag_data}
 
 
@@ -578,6 +661,7 @@ def get_instruction():
 def update_instruction(req: InstructionUpdateRequest):
     """instruction.txt dosyasını günceller."""
     path = save_system_instruction(req.content)
+    semantic_cache.clear(reason="instruction_updated")
     return {
         "status": "updated",
         "path": str(path),
@@ -639,6 +723,7 @@ def list_documents():
 def delete_document(source: Optional[str] = Query(default=None)):
     """Belirli bir dokümanı veya source verilmezse tüm koleksiyonu ve saklanan PDF kopyalarını siler."""
     docs_dir = get_docs_dir()
+    semantic_cache.clear(reason="document_deleted")
     if source:
         safe_src = os.path.basename(source).strip()
         vector_store.delete_by_source(source)
@@ -738,6 +823,7 @@ def upload_document(file: UploadFile = File(...), enable_ocr: bool = True, use_v
         dense_vecs, sparse_vecs = embedder.encode(texts)
 
         vector_store.upsert_chunks(chunks, dense_vecs, sparse_vecs, replace_existing=True)
+        semantic_cache.clear(reason=f"uploaded:{safe_filename}")
         print(f"[Upload] '{safe_filename}' Qdrant veritabanına kaydedildi.", flush=True)
 
         return {
@@ -787,6 +873,7 @@ def ingest_web_url(req: UrlIngestRequest):
         texts = [c["text"] for c in chunks]
         dense_vecs, sparse_vecs = embedder.encode(texts)
         vector_store.upsert_chunks(chunks, dense_vecs, sparse_vecs, replace_existing=True)
+        semantic_cache.clear(reason=f"ingested_url:{source_label}")
         print(f"[URL Ingest] '{source_label}' ({len(chunks)} parça) Qdrant'a kaydedildi.", flush=True)
 
         return {
@@ -819,15 +906,20 @@ def ask_question(request: QueryRequest):
 
     rag_data = _retrieve_and_rerank(request)
     synth_question = rag_data.get("effective_question") or request.question
-    answer = generate_answer(
-        synth_question,
-        rag_data["sources"],
-        chat_history=rag_data["history_dicts"],
-        sql_results=rag_data.get("sql_results"),
-        vision_result=rag_data.get("vision"),
-    )
+    cache_hit = rag_data.get("cache_hit")
 
-    return {
+    if cache_hit:
+        answer = rag_data.get("cached_answer", "")
+    else:
+        answer = generate_answer(
+            synth_question,
+            rag_data["sources"],
+            chat_history=rag_data["history_dicts"],
+            sql_results=rag_data.get("sql_results"),
+            vision_result=rag_data.get("vision"),
+        )
+
+    resp_payload = {
         "question": request.question,
         "effective_question": synth_question,
         "sub_queries": rag_data["clean_queries"],
@@ -841,7 +933,18 @@ def ask_question(request: QueryRequest):
         "router": rag_data.get("router"),
         "sql_results": rag_data.get("sql_results", []),
         "vision": rag_data.get("vision"),
+        "cache_hit": cache_hit,
+        "session_id": request.session_id,
     }
+
+    if not cache_hit and request.use_semantic_cache and settings.ENABLE_SEMANTIC_CACHE and not request.image_base64:
+        scope_key = rag_data.get("cache_scope") or semantic_cache.build_scope_key(
+            request.source_filter, request.use_tool_router, request.use_parent_context
+        )
+        semantic_cache.store(synth_question, scope_key=scope_key, payload=resp_payload)
+
+    _persist_turn_safely(request, resp_payload)
+    return resp_payload
 
 
 @app.post("/ask/stream")
@@ -882,6 +985,7 @@ def ask_question_stream(request: QueryRequest):
         ) + "\n"
 
         synth_question = rag_data.get("effective_question") or request.question
+        cache_hit = rag_data.get("cache_hit")
         meta_payload = {
             "type": "metadata",
             "question": request.question,
@@ -896,33 +1000,52 @@ def ask_question_stream(request: QueryRequest):
             "router": rag_data.get("router"),
             "sql_results": rag_data.get("sql_results", []),
             "vision": rag_data.get("vision"),
+            "cache_hit": cache_hit,
+            "session_id": request.session_id,
         }
         yield json.dumps(meta_payload, ensure_ascii=False) + "\n"
 
-        try:
-            for token in stream_answer(
-                synth_question,
-                rag_data["sources"],
-                chat_history=rag_data["history_dicts"],
-                sql_results=rag_data.get("sql_results"),
-                vision_result=rag_data.get("vision"),
-            ):
-                yield json.dumps({"type": "token", "content": token}, ensure_ascii=False) + "\n"
-        except Exception as exc:
-            log_error(
-                source="FastAPI /ask/stream (Ollama)",
-                title="Ollama Canlı Yanıt Üretim Hatası",
-                error=exc,
-                context={"question": request.question},
+        stream_buf: list[str] = []
+        if cache_hit:
+            cached_ans = rag_data.get("cached_answer", "")
+            stream_buf.append(cached_ans)
+            yield json.dumps({"type": "token", "content": cached_ans}, ensure_ascii=False) + "\n"
+        else:
+            try:
+                for token in stream_answer(
+                    synth_question,
+                    rag_data["sources"],
+                    chat_history=rag_data["history_dicts"],
+                    sql_results=rag_data.get("sql_results"),
+                    vision_result=rag_data.get("vision"),
+                ):
+                    stream_buf.append(token)
+                    yield json.dumps({"type": "token", "content": token}, ensure_ascii=False) + "\n"
+            except Exception as exc:
+                log_error(
+                    source="FastAPI /ask/stream (Ollama)",
+                    title="Ollama Canlı Yanıt Üretim Hatası",
+                    error=exc,
+                    context={"question": request.question},
+                )
+                yield json.dumps(
+                    {
+                        "type": "error",
+                        "content": f"Ollama yanıt üretirken hata oluştu ({type(exc).__name__}: {exc}). "
+                                   f"Ollama'nın açık olduğundan ve '{os.environ.get('OLLAMA_MODEL', 'qwen2.5:7b')}' modelinin kurulu olduğundan emin olun."
+                    },
+                    ensure_ascii=False
+                ) + "\n"
+
+        final_stream_ans = "".join(stream_buf)
+        full_record = {k: v for k, v in meta_payload.items() if k != "type"}
+        full_record["answer"] = final_stream_ans
+        if not cache_hit and final_stream_ans and request.use_semantic_cache and settings.ENABLE_SEMANTIC_CACHE and not request.image_base64:
+            scope_key = rag_data.get("cache_scope") or semantic_cache.build_scope_key(
+                request.source_filter, request.use_tool_router, request.use_parent_context
             )
-            yield json.dumps(
-                {
-                    "type": "error",
-                    "content": f"Ollama yanıt üretirken hata oluştu ({type(exc).__name__}: {exc}). "
-                               f"Ollama'nın açık olduğundan ve '{os.environ.get('OLLAMA_MODEL', 'qwen2.5:7b')}' modelinin kurulu olduğundan emin olun."
-                },
-                ensure_ascii=False
-            ) + "\n"
+            semantic_cache.store(synth_question, scope_key=scope_key, payload=full_record)
+        _persist_turn_safely(request, full_record)
 
         yield json.dumps({"type": "done"}, ensure_ascii=False) + "\n"
 
@@ -947,6 +1070,7 @@ def _run_background_query_job(job_id: str, request: QueryRequest) -> None:
                 rag_data = step_evt["data"]
 
         synth_question = rag_data.get("effective_question") or request.question
+        cache_hit = rag_data.get("cache_hit")
         meta_payload = {
             "question": request.question,
             "effective_question": synth_question,
@@ -960,6 +1084,8 @@ def _run_background_query_job(job_id: str, request: QueryRequest) -> None:
             "router": rag_data.get("router"),
             "sql_results": rag_data.get("sql_results", []),
             "vision": rag_data.get("vision"),
+            "cache_hit": cache_hit,
+            "session_id": request.session_id,
         }
 
         with _JOBS_LOCK:
@@ -969,27 +1095,39 @@ def _run_background_query_job(job_id: str, request: QueryRequest) -> None:
                 job["percent"] = 94
                 job["message"] = "Kanıtlar hazırlandı, Ollama yanıtı oluşturuyor..."
 
-        tokens_buf: list[str] = []
-        tok_count = 0
-        for token in stream_answer(
-            synth_question,
-            rag_data.get("sources", []),
-            chat_history=rag_data.get("history_dicts"),
-            sql_results=rag_data.get("sql_results"),
-            vision_result=rag_data.get("vision"),
-        ):
-            tokens_buf.append(token)
-            tok_count += 1
-            partial = "".join(tokens_buf)
-            with _JOBS_LOCK:
-                job = _QUERY_JOBS.get(job_id)
-                if job is not None:
-                    job["answer"] = partial
-                    if tok_count in (12, 35, 75, 120):
-                        job["percent"] = min(99, 94 + (tok_count // 25) + 1)
-                        job["message"] = "Ollama yanıtı yazıyor..."
+        if cache_hit:
+            final_ans = rag_data.get("cached_answer", "")
+        else:
+            tokens_buf: list[str] = []
+            tok_count = 0
+            for token in stream_answer(
+                synth_question,
+                rag_data.get("sources", []),
+                chat_history=rag_data.get("history_dicts"),
+                sql_results=rag_data.get("sql_results"),
+                vision_result=rag_data.get("vision"),
+            ):
+                tokens_buf.append(token)
+                tok_count += 1
+                partial = "".join(tokens_buf)
+                with _JOBS_LOCK:
+                    job = _QUERY_JOBS.get(job_id)
+                    if job is not None:
+                        job["answer"] = partial
+                        if tok_count in (12, 35, 75, 120):
+                            job["percent"] = min(99, 94 + (tok_count // 25) + 1)
+                            job["message"] = "Ollama yanıtı yazıyor..."
+            final_ans = "".join(tokens_buf)
 
-        final_ans = "".join(tokens_buf)
+        meta_payload["answer"] = final_ans
+        if not cache_hit and final_ans and request.use_semantic_cache and settings.ENABLE_SEMANTIC_CACHE and not request.image_base64:
+            scope_key = rag_data.get("cache_scope") or semantic_cache.build_scope_key(
+                request.source_filter, request.use_tool_router, request.use_parent_context
+            )
+            semantic_cache.store(synth_question, scope_key=scope_key, payload=meta_payload)
+
+        _persist_turn_safely(request, meta_payload)
+
         with _JOBS_LOCK:
             job = _QUERY_JOBS.get(job_id)
             if job is not None:
@@ -1104,6 +1242,7 @@ def get_company_db_schema_details():
 def reseed_company_db(reset: bool = True):
     """Kurumsal PostgreSQL veri setini sıfırdan oluşturur / yeniler."""
     stats = company_db.ensure_initialized_and_seeded(force_reseed=reset)
+    semantic_cache.clear(reason="postgres_reseeded")
     return {"status": "seeded", "stats": stats}
 
 
@@ -1117,3 +1256,90 @@ def run_readonly_company_query(req: SqlPreviewRequest):
         raise HTTPException(status_code=400, detail=str(val_err))
     except Exception as db_err:
         raise HTTPException(status_code=422, detail=f"PostgreSQL sorgu hatası: {db_err}")
+
+
+@app.get("/cache/stats")
+def get_semantic_cache_stats():
+    """Anlamsal önbelleğin (Semantic Cache) doluluk ve isabet istatistiklerini döndürür."""
+    return semantic_cache.stats()
+
+
+@app.delete("/cache")
+def clear_semantic_cache():
+    """Anlamsal önbellekteki tüm kayıtları temizler."""
+    removed = semantic_cache.clear(reason="manual_api_clear")
+    return {"status": "cleared", "removed_entries": removed, "stats": semantic_cache.stats()}
+
+
+@app.get("/system/vram")
+def get_system_vram_status():
+    """RTX 4060 CUDA bellek durumu ile Ollama aktif yüklü model VRAM profilini döndürür."""
+    return get_vram_profile_status()
+
+
+@app.get("/chat/sessions")
+def list_chat_sessions(limit: int = Query(default=40, ge=1, le=200)):
+    """PostgreSQL app_meta şemasında kayıtlı kalıcı sohbet oturumlarını listeler."""
+    return {"sessions": chat_store.list_sessions(limit=limit)}
+
+
+@app.post("/chat/sessions")
+def create_chat_session(req: ChatSessionCreateRequest):
+    """Yeni bir kalıcı sohbet oturumu oluşturur."""
+    return chat_store.create_session(title=req.title, session_id=req.session_id)
+
+
+@app.get("/chat/sessions/{session_id}")
+def get_chat_session(session_id: str):
+    """Belirtilen sohbet oturumunun tüm mesaj geçmişini ve son yanıt meta verisini getirir."""
+    session = chat_store.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"Sohbet oturumu bulunamadı: {session_id}")
+    return session
+
+
+@app.put("/chat/sessions/{session_id}")
+def rename_chat_session(session_id: str, req: ChatSessionRenameRequest):
+    """Sohbet oturumunun başlığını günceller."""
+    ok = chat_store.rename_session(session_id, req.title)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Sohbet oturumu güncellenemedi: {session_id}")
+    return {"status": "renamed", "session_id": session_id, "title": req.title.strip()}
+
+
+@app.delete("/chat/sessions/{session_id}")
+def delete_chat_session(session_id: str):
+    """Belirtilen sohbet oturumunu ve mesajlarını siler."""
+    ok = chat_store.delete_session(session_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Sohbet oturumu bulunamadı: {session_id}")
+    return {"status": "deleted", "session_id": session_id}
+
+
+@app.post("/export/pdf")
+def export_report_pdf(req: ExportReportRequest):
+    """Yanıtı ve kanıtlarını A4 PDF rapor baytları olarak döndürür."""
+    pdf_bytes = export_answer_to_pdf_bytes(req.ask_data)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="yanit_raporu.pdf"'},
+    )
+
+
+@app.post("/export/excel")
+def export_report_excel(req: ExportReportRequest):
+    """SQL sonuç tablolarını ve yanıt özetini Excel (.xlsx) olarak döndürür."""
+    xlsx_bytes = export_sql_results_to_excel_bytes(req.ask_data)
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="sql_analiz_raporu.xlsx"'},
+    )
+
+
+@app.post("/export/markdown")
+def export_report_markdown(req: ExportReportRequest):
+    """Yanıtı ve kanıtlarını Markdown (.md) olarak döndürür."""
+    md_text = export_answer_to_markdown(req.ask_data)
+    return {"markdown": md_text}

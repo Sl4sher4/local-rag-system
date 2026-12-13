@@ -25,6 +25,12 @@ class Settings(BaseSettings):
     ENABLE_QUERY_EXPANSION: bool = True
     ENABLE_OCR: bool = True
     OCR_DPI: int = 200
+    ENABLE_SEMANTIC_CACHE: bool = True
+    SEMANTIC_CACHE_THRESHOLD: float = 0.96
+    SEMANTIC_CACHE_MAX_SIZE: int = 250
+    VRAM_AUTO_SWAP: bool = True
+    OLLAMA_KEEP_ALIVE: str = "15m"
+    VISION_KEEP_ALIVE: str = "45s"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

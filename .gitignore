@@ -19,6 +19,7 @@ temp_uploads/
 # Canlı çalışma zamanı hata günlüğü, yerel raporlar ve test belgeleri
 hatalar.md
 Cumartesi_Gelisim_ve_Yol_Haritasi_Raporu.pdf
+golden_benchmark_results.json
 test_taranmis_porter.pdf
 test_finans_tablosu.xlsx
 test_el_yazisi_notlar.jpg

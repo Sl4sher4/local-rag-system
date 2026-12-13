@@ -8,6 +8,7 @@ import pymupdf
 
 from app.core.config import settings
 from app.core.error_logger import log_error
+from app.core.vram_manager import prepare_vram_for_vision, release_vision_vram_for_text_llm
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _THINK_TAG_RE = re.compile(r"<think>[\s\S]*?</think>", flags=re.IGNORECASE)
@@ -185,6 +186,7 @@ def _parse_vision_response(raw_text: str) -> dict[str, Any]:
 def analyze_image_with_vision_llm(
     image_input: str | bytes | Path,
     source_hint: str = "",
+    release_after: bool = False,
 ) -> dict[str, Any]:
     """
     Görseli RTX 4060 uyumlu Vision LLM (qwen3-vl:4b) ve vision_instruction.txt ile analiz eder.
@@ -194,6 +196,7 @@ def analyze_image_with_vision_llm(
     vision_model = (settings.VISION_MODEL or "qwen3-vl:4b-instruct").strip()
     vision_instruction = load_vision_instruction()
     img_bytes = _prepare_image_bytes_for_rtx4060(image_input)
+    swap_info = prepare_vram_for_vision(unload_text_llm=True)
 
     hint_line = f"Dosya Adı: {source_hint}\n" if source_hint else ""
     user_prompt = (
@@ -225,6 +228,9 @@ def analyze_image_with_vision_llm(
         raw_out = res.get("message", {}).get("content", "")
         parsed = _parse_vision_response(raw_out)
         parsed["model"] = vision_model
+        parsed["vram_swapped"] = bool(swap_info.get("swapped"))
+        if release_after:
+            release_vision_vram_for_text_llm()
         return parsed
     except Exception as exc:
         log_error(

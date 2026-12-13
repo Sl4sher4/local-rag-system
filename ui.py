@@ -1,11 +1,18 @@
 import base64
 import json
 import re
+import uuid
 from typing import Optional
 import pandas as pd
 import streamlit as st
 import requests
+from app.bi.chart_builder import build_altair_bi_chart, humanize_column_name, prepare_bi_dataframe_and_spec
 from app.core.error_logger import log_error, read_error_log
+from app.export.report_exporter import (
+    export_answer_to_markdown,
+    export_answer_to_pdf_bytes,
+    export_sql_results_to_excel_bytes,
+)
 from app.ui_notifier import (
     apply_completed_job_to_session,
     play_chime_html,
@@ -21,6 +28,8 @@ st.title("🔍 Lokal Hibrit RAG — Adım Adım Boru Hattı İzleyici")
 
 if "chat_history" not in st.session_state:
     st.session_state["chat_history"] = []
+if "current_session_id" not in st.session_state:
+    st.session_state["current_session_id"] = uuid.uuid4().hex[:16]
 if "rendered_pages" not in st.session_state:
     st.session_state["rendered_pages"] = {}
 if "active_citation_preview" not in st.session_state:
@@ -81,6 +90,36 @@ def fetch_documents() -> tuple[list[dict], bool]:
 def fetch_instruction(endpoint: str = "/instruction") -> Optional[dict]:
     try:
         res = requests.get(f"{API_URL}{endpoint}", timeout=5)
+        if res.status_code == 200:
+            return res.json()
+    except requests.RequestException:
+        pass
+    return None
+
+
+def fetch_chat_sessions() -> list[dict]:
+    try:
+        res = requests.get(f"{API_URL}/chat/sessions", params={"limit": 30}, timeout=4)
+        if res.status_code == 200:
+            return res.json().get("sessions", [])
+    except requests.RequestException:
+        pass
+    return []
+
+
+def fetch_cache_stats() -> Optional[dict]:
+    try:
+        res = requests.get(f"{API_URL}/cache/stats", timeout=3)
+        if res.status_code == 200:
+            return res.json()
+    except requests.RequestException:
+        pass
+    return None
+
+
+def fetch_vram_status() -> Optional[dict]:
+    try:
+        res = requests.get(f"{API_URL}/system/vram", timeout=3)
         if res.status_code == 200:
             return res.json()
     except requests.RequestException:
@@ -156,12 +195,82 @@ with st.sidebar:
         value=True,
         help="Soruya ezbere yanıt vermek yerine önce Function Calling ile karar verir: RAG Dokümanları mı, PostgreSQL Şirket Veritabanı (Text-to-SQL) mı, yoksa İkisi Birden mi?"
     )
+    use_semantic_cache = st.toggle(
+        "⚡ Anlamsal Önbellek (Semantic Cache >=0.96)",
+        value=True,
+        help="Daha önce sorulmuş veya BGE-M3 kosinüs benzerliği >=0.96 olan soruları önbellekten milisaniyeler içinde döndürür; belge/veritabanı güncellendiğinde otomatik temizlenir."
+    )
     turns_count = len(st.session_state["chat_history"]) // 2
-    st.caption(f"Aktif Sohbet Geçmişi: **{turns_count}** tur")
-    if st.button("🔄 Sohbet Hafızasını Sıfırla", use_container_width=True, key="sidebar_reset_mem"):
+    st.caption(f"Aktif Sohbet Geçmişi: **{turns_count}** tur | Oturum: `{st.session_state['current_session_id'][:8]}`")
+    if st.button("➕ Yeni Sohbet Oturumu Başlat", use_container_width=True, key="sidebar_reset_mem"):
+        st.session_state["current_session_id"] = uuid.uuid4().hex[:16]
         st.session_state["chat_history"] = []
         st.session_state.pop("ask_data", None)
         st.rerun()
+
+    if api_online:
+        saved_sessions = fetch_chat_sessions()
+        with st.expander(f"💬 Kayıtlı Sohbet Oturumları ({len(saved_sessions)})", expanded=False):
+            if not saved_sessions:
+                st.caption("Henüz PostgreSQL'e kaydedilmiş bir sohbet oturumu bulunmuyor.")
+            else:
+                sess_labels = [
+                    f"{s['title']} ({s.get('turn_count', 0)} tur)"
+                    for s in saved_sessions
+                ]
+                chosen_s_idx = st.selectbox(
+                    "Geçmiş bir konuşmayı seçin:",
+                    range(len(saved_sessions)),
+                    format_func=lambda i: sess_labels[i],
+                    key="saved_session_picker",
+                )
+                picked_sid = saved_sessions[chosen_s_idx]["session_id"]
+                sc1, sc2 = st.columns(2)
+                with sc1:
+                    if st.button("📂 Yükle", key="btn_load_sess", use_container_width=True):
+                        s_res = requests.get(f"{API_URL}/chat/sessions/{picked_sid}", timeout=5)
+                        if s_res.status_code == 200:
+                            s_obj = s_res.json()
+                            st.session_state["current_session_id"] = s_obj["session_id"]
+                            st.session_state["chat_history"] = s_obj.get("chat_history", [])
+                            if s_obj.get("last_ask_data"):
+                                st.session_state["ask_data"] = s_obj["last_ask_data"]
+                            st.toast(f"'{s_obj['title']}' oturumu yüklendi.")
+                            st.rerun()
+                with sc2:
+                    if st.button("🗑️ Sil", key="btn_del_sess", use_container_width=True):
+                        requests.delete(f"{API_URL}/chat/sessions/{picked_sid}", timeout=5)
+                        if st.session_state["current_session_id"] == picked_sid:
+                            st.session_state["current_session_id"] = uuid.uuid4().hex[:16]
+                            st.session_state["chat_history"] = []
+                            st.session_state.pop("ask_data", None)
+                        st.rerun()
+
+        cache_info = fetch_cache_stats()
+        if cache_info is not None:
+            with st.expander(
+                f"⚡ Önbellek & RTX 4060 VRAM ({cache_info.get('entries', 0)} kayıt | %{cache_info.get('hit_rate_percent', 0)} isabet)",
+                expanded=False,
+            ):
+                st.caption(
+                    f"Kayıt: **{cache_info.get('entries', 0)}** | İsabet: **{cache_info.get('hits', 0)}** | "
+                    f"Eşik: **{cache_info.get('threshold', 0.96)}**"
+                )
+                if st.button("🧹 Anlamsal Önbelleği Temizle", use_container_width=True, key="btn_clear_sem_cache"):
+                    requests.delete(f"{API_URL}/cache", timeout=5)
+                    st.toast("Anlamsal önbellek temizlendi.")
+                    st.rerun()
+                vram_st = fetch_vram_status()
+                if vram_st:
+                    cuda_d = vram_st.get("cuda") or {}
+                    st.caption(
+                        f"🎮 **GPU:** `{cuda_d.get('device_name', 'CPU')}` "
+                        f"*(PyTorch: `{cuda_d.get('torch_allocated_mb', 0):.0f} MB` / `{cuda_d.get('total_mb', 0):.0f} MB`)*"
+                    )
+                    loaded_m = vram_st.get("ollama_loaded_models") or []
+                    if loaded_m:
+                        m_str = ", ".join(f"`{m['name']}` ({m['vram_mb']:.0f} MB)" for m in loaded_m)
+                        st.caption(f"🧠 **Ollama Aktif VRAM:** {m_str}")
 
     st.divider()
     with st.expander("📜 Sistem Talimatı (instruction.txt)", expanded=False):
@@ -391,9 +500,10 @@ with tab2:
             reset_clicked = st.form_submit_button("🔄 Hafızayı Sıfırla", use_container_width=True)
 
     if reset_clicked:
+        st.session_state["current_session_id"] = uuid.uuid4().hex[:16]
         st.session_state["chat_history"] = []
         st.session_state.pop("ask_data", None)
-        st.toast("Sohbet hafızası temizlendi.")
+        st.toast("Yeni sohbet oturumu başlatıldı ve hafıza temizlendi.")
         st.rerun()
 
     if submitted:
@@ -420,6 +530,8 @@ with tab2:
                 "use_tool_router": use_tool_router,
                 "use_relation_check": use_relation_check and use_memory,
                 "use_memory": use_memory,
+                "use_semantic_cache": use_semantic_cache,
+                "session_id": st.session_state["current_session_id"] if use_memory else None,
                 "image_base64": img_b64,
                 "image_filename": img_fname,
             }
@@ -505,7 +617,51 @@ with tab2:
 
         if not streamed_now:
             st.markdown("### 🤖 Adım 4: Ollama Nihai Yanıtı")
+            cache_hit_meta = ans_data.get("cache_hit") or {}
+            if cache_hit_meta.get("hit"):
+                st.success(
+                    f"⚡ **Anlamsal Önbellekten Getirildi** — Benzerlik: **%{cache_hit_meta.get('similarity', 1.0) * 100:.1f}** "
+                    f"*(Arama Süresi: `{cache_hit_meta.get('lookup_ms', 0)} ms` | Eşleşen Soru: `{cache_hit_meta.get('matched_question', '')[:85]}`)*"
+                )
             st.info(ans_data.get("answer", ""))
+
+        # Tek tıkla PDF / Excel / Markdown Rapor Dışa Aktarma Çubuğu
+        exp_c1, exp_c2, exp_c3 = st.columns(3)
+        with exp_c1:
+            st.download_button(
+                label="📄 Yanıtı PDF Raporu İndir",
+                data=export_answer_to_pdf_bytes(ans_data),
+                file_name="yanit_kanit_raporu.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+                key="dl_ans_pdf",
+            )
+        with exp_c2:
+            st.download_button(
+                label="📥 SQL & Özeti Excel (.xlsx) İndir",
+                data=export_sql_results_to_excel_bytes(ans_data),
+                file_name="kurumsal_sql_analiz.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                key="dl_ans_xlsx",
+            )
+        with exp_c3:
+            st.download_button(
+                label="📝 Yanıtı Markdown (.md) İndir",
+                data=export_answer_to_markdown(ans_data).encode("utf-8"),
+                file_name="yanit_raporu.md",
+                mime="text/markdown",
+                use_container_width=True,
+                key="dl_ans_md",
+            )
+
+        if len(st.session_state["chat_history"]) >= 2:
+            with st.expander(f"💬 Aktif Oturum Konuşma Geçmişi ({len(st.session_state['chat_history']) // 2} Tur)", expanded=False):
+                for m_idx, turn in enumerate(st.session_state["chat_history"], start=1):
+                    role_icon = "🧑 **Kullanıcı:**" if turn.get("role") == "user" else "🤖 **Asistan:**"
+                    st.markdown(f"{role_icon}\n\n{turn.get('content', '')}")
+                    if m_idx < len(st.session_state["chat_history"]):
+                        st.divider()
 
         # Yanıt içindeki kaynak atıfları için tek tıkla fosforlu sayfa açıcı butonlar
         cited_items = extract_answer_citations(ans_data.get("answer", ""))
@@ -632,6 +788,52 @@ with tab2:
                         rows_data = s_item.get("rows") or []
                         if rows_data:
                             st.dataframe(pd.DataFrame(rows_data), use_container_width=True, hide_index=True)
+
+                            # --- OTOMATİK İŞ ZEKASI GRAFİĞİ (TEXT-TO-CHART) ---
+                            bi_spec = prepare_bi_dataframe_and_spec(rows_data, question=ans_data.get("question", ""))
+                            if bi_spec is not None:
+                                st.markdown("#### 📊 Otomatik İş Zekası (BI) Görselleştirmesi")
+                                kpis = bi_spec["kpis"]
+                                k1, k2, k3 = st.columns(3)
+                                k1.metric(f"Toplam — {kpis['metric_label']}", f"{kpis['total']:,.2f}")
+                                k2.metric(f"Ortalama — {kpis['metric_label']}", f"{kpis['average']:,.2f}")
+                                k3.metric(f"Zirve ({kpis['top_label']})", f"{kpis['top_value']:,.2f}")
+
+                                ctrl_c1, ctrl_c2 = st.columns([2, 3])
+                                type_options = ["bar", "line"] + (["donut"] if bi_spec["can_donut"] else [])
+                                type_labels = {
+                                    "bar": "📊 Sütun Grafiği",
+                                    "line": "📈 Çizgi Trend Grafiği",
+                                    "donut": "🍩 Oransal Dağılım (Donut)",
+                                }
+                                default_t_idx = type_options.index(bi_spec["recommended_type"]) if bi_spec["recommended_type"] in type_options else 0
+                                with ctrl_c1:
+                                    chosen_c_type = st.radio(
+                                        "Grafik Türü:",
+                                        type_options,
+                                        index=default_t_idx,
+                                        format_func=lambda k: type_labels.get(k, k),
+                                        horizontal=True,
+                                        key=f"bi_chart_type_{s_idx}",
+                                    )
+                                with ctrl_c2:
+                                    if len(bi_spec["metric_cols"]) > 1 and chosen_c_type != "donut":
+                                        chosen_metrics = st.multiselect(
+                                            "Karşılaştırılacak Göstergeler:",
+                                            options=bi_spec["metric_cols"],
+                                            default=bi_spec["metric_cols"][:2],
+                                            format_func=humanize_column_name,
+                                            key=f"bi_metrics_{s_idx}",
+                                        )
+                                    else:
+                                        chosen_metrics = [bi_spec["primary_metric"]]
+
+                                alt_chart = build_altair_bi_chart(
+                                    bi_spec,
+                                    chart_type=chosen_c_type,
+                                    selected_metrics=chosen_metrics or [bi_spec["primary_metric"]],
+                                )
+                                st.altair_chart(alt_chart, use_container_width=True)
                         else:
                             st.info("Sorgu başarıyla çalıştı ancak eşleşen satır bulunamadı (0 kayıt).")
                     else:
