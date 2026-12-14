@@ -19,6 +19,14 @@ from app.export.report_exporter import (
     export_answer_to_markdown,
     export_answer_to_pdf_bytes,
     export_sql_results_to_excel_bytes,
+    export_study_notes_to_pdf_bytes,
+)
+from app.generation.study_notes import (
+    DEFAULT_FALLBACK_STUDY_NOTES_INSTRUCTION,
+    build_study_note_messages,
+    collect_study_note_chunks,
+    generate_study_notes,
+    load_study_notes_instruction,
 )
 from app.retrieval.semantic_cache import SemanticQueryCache
 from app.retrieval.tool_router import route_question_with_tools
@@ -66,9 +74,11 @@ from app.main import (
     get_latest_query_job,
     get_query_job_status,
     get_relation_instruction,
+    get_study_notes_instruction,
     get_vision_instruction,
     update_instruction,
     update_relation_instruction,
+    update_study_notes_instruction,
     update_vision_instruction,
     upload_document,
 )
@@ -1241,6 +1251,104 @@ class TestRAGPipelineFixes(unittest.TestCase):
                 self.assertTrue(bench_json.exists())
             finally:
                 db.close()
+
+    def test_study_notes_generator_modes_and_pdf_export(self):
+        # 1. study_notes_instruction.txt dinamik okuma ve güncelleme
+        real_sn_inst = load_study_notes_instruction()
+        self.assertIn("Ders Notu", real_sn_inst)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_sn = Path(tmpdir) / "study_notes_instruction.txt"
+            temp_sn.write_text("Özel Ders Notu Kuralı", encoding="utf-8")
+            with patch.object(settings, "STUDY_NOTES_INSTRUCTION_FILE", str(temp_sn)):
+                self.assertEqual(load_study_notes_instruction(), "Özel Ders Notu Kuralı")
+                update_study_notes_instruction(InstructionUpdateRequest(content="Güncel Ders Notu Kuralı"))
+                self.assertEqual(get_study_notes_instruction()["content"], "Güncel Ders Notu Kuralı")
+                temp_sn.write_text("   ", encoding="utf-8")
+                self.assertEqual(load_study_notes_instruction(), DEFAULT_FALLBACK_STUDY_NOTES_INSTRUCTION)
+
+        # 2. Sayfa aralığı (page_range) ve konu (topic) modlarında kronolojik toplama + indeks eleme
+        mem_store = LocalVectorStore(path=":memory:", collection_name="study_notes_test")
+        try:
+            chunks = [
+                {
+                    "chunk_id": "sn_0",
+                    "text": "Giriş: Ağ katmanları veri iletimini düzenler.",
+                    "metadata": {"source": "ag_dersi.pdf", "page": 10, "chunk_index": 0, "parent_id": "p0", "parent_text": "Giriş tam metin."},
+                },
+                {
+                    "chunk_id": "sn_1",
+                    "text": "Özel IPv4 ve NAT: İç ağ adreslerini genel internete çevirir.",
+                    "metadata": {"source": "ag_dersi.pdf", "page": 35, "chunk_index": 1, "parent_id": "p1", "parent_text": "NAT tam ders anlatımı."},
+                },
+                {
+                    "chunk_id": "sn_2",
+                    "text": "Kapsülleme (Encapsulation): Protokol başlıklarını katmanlar arası sarar.",
+                    "metadata": {"source": "ag_dersi.pdf", "page": 45, "chunk_index": 2, "parent_id": "p2", "parent_text": "Kapsülleme tam ders anlatımı."},
+                },
+                {
+                    "chunk_id": "sn_3",
+                    "text": "INDEXES: NAT .... 35, 45",
+                    "metadata": {"source": "ag_dersi.pdf", "page": 640, "section": "INDEXES", "chunk_index": 3},
+                },
+            ]
+            mem_store.upsert_chunks(
+                chunks,
+                [[0.4] * 1024 for _ in chunks],
+                [{"indices": [1], "values": [0.9]} for _ in chunks],
+            )
+
+            # Sayfa 30-50 aralığında yalnızca Sayfa 35 ve Sayfa 45 kronolojik sırayla gelmeli
+            range_res = collect_study_note_chunks(
+                mode="page_range",
+                source_filter="ag_dersi.pdf",
+                start_page=30,
+                end_page=50,
+                store=mem_store,
+            )
+            pages_got = [c["metadata"]["page"] for c in range_res["chunks"]]
+            self.assertEqual(pages_got, [35, 45])
+
+            # Genel belge modunda INDEX sayfası elenmeli
+            full_res = collect_study_note_chunks(mode="full_doc", source_filter="ag_dersi.pdf", store=mem_store)
+            self.assertEqual([c["metadata"]["page"] for c in full_res["chunks"]], [10, 35, 45])
+
+            # Mesaj oluşturucu XML kaynak çapalarını ve denetim kilidini içermeli
+            msgs = build_study_note_messages("NAT ve Kapsülleme", range_res["chunks"], style="comprehensive")
+            self.assertIn('<parca sira="1" kaynak="ag_dersi.pdf" sayfa="35">', msgs[-1]["content"])
+            self.assertIn("<zorunlu_denetim>", msgs[-1]["content"])
+
+            with patch(
+                "app.generation.study_notes.ollama.chat",
+                return_value={
+                    "message": {
+                        "content": (
+                            "# 📖 NAT ve Kapsülleme — Ders Notu\n\n"
+                            "## 1. Konunun Özeti\n"
+                            "- **NAT (Network Address Translation):** Özel IPv4 adreslerini çevirir [ag_dersi.pdf, Sayfa 35].\n"
+                            "| Kavram | Görev | Kaynak |\n| --- | --- | --- |\n"
+                            "| Kapsülleme | Veri paketini sarmalar | [ag_dersi.pdf, Sayfa 45] |"
+                        )
+                    }
+                },
+            ):
+                md_out = generate_study_notes("NAT ve Kapsülleme", range_res["chunks"])
+                self.assertIn("[ag_dersi.pdf, Sayfa 35]", md_out)
+
+                pdf_bytes = export_study_notes_to_pdf_bytes(
+                    {
+                        "title": "NAT ve Kapsülleme",
+                        "scope_label": range_res["scope_label"],
+                        "notes_markdown": md_out,
+                        "sources": range_res["chunks"],
+                    }
+                )
+                self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+                doc_chk = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+                self.assertIn("NAT", doc_chk[0].get_text())
+                doc_chk.close()
+        finally:
+            mem_store.close()
 
 
 if __name__ == "__main__":

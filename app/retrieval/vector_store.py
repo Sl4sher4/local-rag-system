@@ -363,5 +363,143 @@ class LocalVectorStore:
         expanded_list.sort(key=lambda x: x["score"], reverse=True)
         return expanded_list
 
+    def fetch_document_chunks(
+        self,
+        source_name: Optional[str] = None,
+        start_page: Optional[int] = None,
+        end_page: Optional[int] = None,
+        max_blocks: int = 14,
+    ) -> list[dict]:
+        """
+        Ders Notu Hazırlayıcı için belirli bir dokümanın (veya sayfa/slayt aralığının) parçalarını
+        kronolojik sırayla getirir, aynı Parent altındaki tekrarları birleştirir ve çok uzun
+        belgelerde tüm bölümleri dengeli kapsayacak şekilde örnekler.
+        """
+        q_filter = None
+        if source_name:
+            q_filter = models.Filter(
+                must=[models.FieldCondition(key="source", match=models.MatchValue(value=source_name))]
+            )
+
+        all_records = []
+        offset = None
+        while True:
+            records, next_offset = self.client.scroll(
+                collection_name=self.collection_name,
+                scroll_filter=q_filter,
+                limit=256,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            all_records.extend(records)
+            if next_offset is None:
+                break
+            offset = next_offset
+
+        if not all_records:
+            return []
+
+        def _first_page_num(val) -> int:
+            nums = re.findall(r"\d+", str(val or "1"))
+            return int(nums[0]) if nums else 1
+
+        def _page_span_nums(val) -> tuple[int, int]:
+            nums = [int(n) for n in re.findall(r"\d+", str(val or "1"))]
+            if not nums:
+                return (1, 1)
+            return (min(nums), max(nums))
+
+        # Kronolojik sırala: (doküman, sayfa, chunk_index)
+        all_records.sort(
+            key=lambda r: (
+                str((r.payload or {}).get("source") or ""),
+                _first_page_num((r.payload or {}).get("page")),
+                int((r.payload or {}).get("chunk_index") or 0),
+            )
+        )
+
+        # Sayfa aralığı filtresi varsa uygula (önce tam aralık içi, boş kalırsa kesişenler)
+        strict_records = []
+        overlap_records = []
+        for rec in all_records:
+            pl = rec.payload or {}
+            p_lo, p_hi = _page_span_nums(pl.get("page"))
+            if start_page is not None and p_hi < start_page:
+                continue
+            if end_page is not None and p_lo > end_page:
+                continue
+            overlap_records.append(rec)
+            if (start_page is None or p_lo >= start_page) and (end_page is None or p_hi <= end_page):
+                strict_records.append(rec)
+
+        filtered_records = strict_records if strict_records else overlap_records
+
+        if not filtered_records:
+            return []
+
+        # Parent bazlı tekilleştirme (aynı 2000 kr Parent bloğunu iki kez ekleme)
+        blocks: list[dict] = []
+        seen_parents: set[str] = set()
+        for rec in filtered_records:
+            pl = rec.payload or {}
+            src = pl.get("source") or ""
+            p_id = pl.get("parent_id") or ""
+            p_txt = pl.get("parent_text") or ""
+            raw_txt = pl.get("text") or ""
+            if not raw_txt.strip():
+                continue
+
+            if p_id and p_txt:
+                g_key = f"{src}::{p_id}"
+                if g_key in seen_parents:
+                    continue
+                seen_parents.add(g_key)
+                eff_page = pl.get("parent_page") or pl.get("page", 1)
+                # Sayfa aralığı dar seçildiyse parent_page aralığın dışına taşmasın diye child page etiketini koru
+                if start_page is not None or end_page is not None:
+                    eff_page = pl.get("page", 1)
+                blocks.append(
+                    {
+                        "id": str(rec.id),
+                        "text": raw_txt,
+                        "expanded_text": p_txt,
+                        "score": 1.0,
+                        "metadata": {
+                            "source": src,
+                            "page": eff_page,
+                            "child_page": pl.get("page", 1),
+                            "section": pl.get("section", ""),
+                            "chunk_index": pl.get("chunk_index", 0),
+                            "expansion_mode": "parent_block",
+                        },
+                    }
+                )
+            else:
+                blocks.append(
+                    {
+                        "id": str(rec.id),
+                        "text": raw_txt,
+                        "expanded_text": raw_txt,
+                        "score": 1.0,
+                        "metadata": {
+                            "source": src,
+                            "page": pl.get("page", 1),
+                            "child_page": pl.get("page", 1),
+                            "section": pl.get("section", ""),
+                            "chunk_index": pl.get("chunk_index", 0),
+                            "expansion_mode": "single",
+                        },
+                    }
+                )
+
+        if len(blocks) <= max_blocks:
+            return blocks
+
+        # Uzun belge/aralıkta başı, ortası ve sonu eşit temsil eden dengeli (stratified) örnekleme
+        n = len(blocks)
+        indices = sorted({int(round(i * (n - 1) / float(max(1, max_blocks - 1)))) for i in range(max_blocks)})
+        return [blocks[i] for i in indices]
+
 
 vector_store = LocalVectorStore()

@@ -215,6 +215,12 @@ Sistem, yalnızca doküman okuyan bir RAG olmaktan çıkarılıp **RTX 4060 (8 G
   `.jpg / .png / .webp` görsellerde önce içinde okunabilir yazı olup olmadığı (`has_readable_text`) denetlenir; çift dilli (Türkçe + İngilizce) el yazısı defter fotoğrafları `%100 GPU` üzerinde ~12 saniyede okunup yanıta işlenir, yazısız görsellerde uydurma yapılmaz.
 - **Faz 10 — Asenkron Arka Plan Arama İşçisi & Mayın Tarlası Canlı Bildirim Motoru (`/ask/async`, `app/ui_notifier.py`, `pages/1_Mayin_Tarlasi.py`):**
   Arama başlatıldıktan sonra Mayın Tarlası sekmesine geçilse bile sorgu arka planda kesintisiz devam eder; oyunu sıfırlamayan canlı yüzde çubuğu ve yanıt bittiğinde sesli/görsel bildirim verir.
+- **Faz 11 — Otomatik İş Zekası Grafikleri (Text-to-Chart) & Tek Tıkla PDF/Excel/MD Çıktı (`app/bi/chart_builder.py`, `app/export/report_exporter.py`):**
+  PostgreSQL sorgu sonuçlarından otomatik interaktif **Altair** Çizgi, Sütun ve Donut grafikleri ile KPI kartları üretir; yanıtları kanıtlarıyla A4 PDF, çok sayfalı Excel (`.xlsx`) ve Markdown olarak indirir.
+- **Faz 12 — PostgreSQL Kalıcı Çoklu Sohbet Oturumları & Anlamsal Önbellek + RTX 4060 VRAM Devri (`chat_store.py`, `semantic_cache.py`, `vram_manager.py`):**
+  Ticari `public` şemasını kirletmeden `app_meta` şemasında konuşma geçmişini kalıcı saklar; `>=0.96` BGE-M3 kosinüs önbelleğiyle eş anlamlı soruları milisaniyede döndürür ve Vision LLM ile 7B metin modeli arasında otomatik VRAM devri yapar.
+- **Faz 13 — Kaynak Doğrulamalı Ders Notu Hazırlayıcı & 32 Senaryoluk Altın Benchmark (`study_notes.py`, `study_notes_instruction.txt`, `eval_golden.py`):**
+  PDF İçindekiler (TOC) bölüm çözümleyicisiyle seçilen ünitelerden (`Chapter 7, 8, 10` vb.) veya sayfa aralıklarından `%100` belgeye sadık ve sayfa referanslı üniversite ders notu (A4 PDF / MD) üretir; tüm sistem 26 birim testi ve 32 altın regresyon senaryosuyla doğrulanır.
 
 ---
 

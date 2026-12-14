@@ -23,6 +23,7 @@ from app.export.report_exporter import (
     export_answer_to_markdown,
     export_answer_to_pdf_bytes,
     export_sql_results_to_excel_bytes,
+    export_study_notes_to_pdf_bytes,
 )
 from app.ingestion.loader import load_pdf
 from app.ingestion.multi_loader import IMAGE_EXTENSIONS, SUPPORTED_EXTENSIONS, load_any_document, load_web_url
@@ -57,6 +58,14 @@ from app.generation.relation_checker import (
     get_relation_instruction_path,
     load_relation_instruction,
     save_relation_instruction,
+)
+from app.generation.study_notes import (
+    collect_study_note_chunks,
+    generate_study_notes,
+    get_study_notes_instruction_path,
+    load_study_notes_instruction,
+    save_study_notes_instruction,
+    stream_study_notes,
 )
 
 UPLOAD_DIR = "./temp_uploads"
@@ -183,6 +192,21 @@ class ChatSessionRenameRequest(BaseModel):
 
 class ExportReportRequest(BaseModel):
     ask_data: dict[str, Any]
+
+
+class StudyNotesRequest(BaseModel):
+    mode: str = "topic"
+    topic: Optional[str] = None
+    source_filter: Optional[str] = None
+    start_page: Optional[int] = None
+    end_page: Optional[int] = None
+    style: str = "comprehensive"
+    extra_focus: Optional[str] = None
+    max_chunks: int = 12
+
+
+class StudyNotesExportRequest(BaseModel):
+    note_data: dict[str, Any]
 
 
 def _persist_turn_safely(request: QueryRequest, payload: dict[str, Any]) -> None:
@@ -1343,3 +1367,141 @@ def export_report_markdown(req: ExportReportRequest):
     """Yanıtı ve kanıtlarını Markdown (.md) olarak döndürür."""
     md_text = export_answer_to_markdown(req.ask_data)
     return {"markdown": md_text}
+
+
+@app.get("/study-notes-instruction")
+def get_study_notes_instruction():
+    """Aktif study_notes_instruction.txt dosyasının yolunu ve güncel içeriğini döndürür."""
+    path = get_study_notes_instruction_path()
+    return {
+        "path": str(path),
+        "exists": path.exists(),
+        "content": load_study_notes_instruction(),
+    }
+
+
+@app.put("/study-notes-instruction")
+def update_study_notes_instruction(req: InstructionUpdateRequest):
+    """study_notes_instruction.txt dosyasını günceller."""
+    path = save_study_notes_instruction(req.content)
+    return {
+        "status": "updated",
+        "path": str(path),
+        "content": load_study_notes_instruction(),
+    }
+
+
+@app.post("/study-notes")
+def create_study_notes(req: StudyNotesRequest):
+    """Seçilen konu, sayfa aralığı veya doküman için kaynak referanslı yapılandırılmış ders notu üretir."""
+    try:
+        collected = collect_study_note_chunks(
+            mode=req.mode,
+            topic=req.topic,
+            source_filter=req.source_filter,
+            start_page=req.start_page,
+            end_page=req.end_page,
+            max_chunks=req.max_chunks,
+        )
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+
+    title_hint = (req.topic or "").strip() or collected["scope_label"]
+    notes_md = generate_study_notes(
+        title_hint=title_hint,
+        chunks=collected["chunks"],
+        style=req.style,
+        extra_focus=req.extra_focus,
+        chapter_groups=collected.get("chapter_groups"),
+    )
+    return {
+        "title": title_hint,
+        "mode": collected["mode"],
+        "style": req.style,
+        "scope_label": collected["scope_label"],
+        "retrieval_queries": collected["retrieval_queries"],
+        "notes_markdown": notes_md,
+        "sources": collected["chunks"],
+    }
+
+
+@app.post("/study-notes/stream")
+def create_study_notes_stream(req: StudyNotesRequest):
+    """Ders notu üretimini canlı % ilerleme çubuğu ve akıcı Markdown tokenlarıyla döndürür."""
+    if (req.mode or "topic").strip().lower() == "topic" and not (req.topic or "").strip():
+        raise HTTPException(status_code=400, detail="Konu modunda ders notu hazırlamak için lütfen bir konu başlığı yazın.")
+
+    def event_stream():
+        yield json.dumps(
+            {"type": "progress", "percent": 15, "message": "📚 Ders dokümanı parçaları toplanıyor ve sayfa sırasına diziliyor..."},
+            ensure_ascii=False,
+        ) + "\n"
+        try:
+            collected = collect_study_note_chunks(
+                mode=req.mode,
+                topic=req.topic,
+                source_filter=req.source_filter,
+                start_page=req.start_page,
+                end_page=req.end_page,
+                max_chunks=req.max_chunks,
+            )
+        except Exception as exc:
+            yield json.dumps({"type": "error", "content": str(exc)}, ensure_ascii=False) + "\n"
+            yield json.dumps({"type": "done"}, ensure_ascii=False) + "\n"
+            return
+
+        title_hint = (req.topic or "").strip() or collected["scope_label"]
+        yield json.dumps(
+            {
+                "type": "progress",
+                "percent": 65,
+                "message": f"✍️ {len(collected['chunks'])} kaynak bölüm doğrulandı; Ollama ders notunu yazıyor...",
+            },
+            ensure_ascii=False,
+        ) + "\n"
+
+        yield json.dumps(
+            {
+                "type": "metadata",
+                "title": title_hint,
+                "mode": collected["mode"],
+                "style": req.style,
+                "scope_label": collected["scope_label"],
+                "retrieval_queries": collected["retrieval_queries"],
+                "sources": collected["chunks"],
+            },
+            ensure_ascii=False,
+        ) + "\n"
+
+        try:
+            for tok in stream_study_notes(
+                title_hint=title_hint,
+                chunks=collected["chunks"],
+                style=req.style,
+                extra_focus=req.extra_focus,
+                chapter_groups=collected.get("chapter_groups"),
+            ):
+                yield json.dumps({"type": "token", "content": tok}, ensure_ascii=False) + "\n"
+        except Exception as exc:
+            log_error(
+                source="FastAPI /study-notes/stream",
+                title="Canlı Ders Notu Üretim Hatası",
+                error=exc,
+                context={"topic": req.topic, "source_filter": req.source_filter},
+            )
+            yield json.dumps({"type": "error", "content": f"Ders notu üretilirken hata oluştu: {exc}"}, ensure_ascii=False) + "\n"
+
+        yield json.dumps({"type": "done"}, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(event_stream(), media_type="application/x-ndjson; charset=utf-8")
+
+
+@app.post("/export/study-notes-pdf")
+def export_study_notes_pdf(req: StudyNotesExportRequest):
+    """Üretilen ders notunu A4 PDF baytları olarak döndürür."""
+    pdf_bytes = export_study_notes_to_pdf_bytes(req.note_data)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="ders_notu.pdf"'},
+    )

@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     INSTRUCTION_FILE: str = "./instruction.txt"
     RELATION_INSTRUCTION_FILE: str = "./relation_instruction.txt"
     VISION_INSTRUCTION_FILE: str = "./vision_instruction.txt"
+    STUDY_NOTES_INSTRUCTION_FILE: str = "./study_notes_instruction.txt"
     ERROR_LOG_FILE: str = "./hatalar.md"
     DATABASE_URL: Optional[str] = None
     POSTGRES_DATA_DIR: str = "./postgres_db"

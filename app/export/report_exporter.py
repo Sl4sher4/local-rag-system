@@ -1,6 +1,7 @@
 import datetime
 import io
 import os
+import re
 import textwrap
 from typing import Any
 
@@ -265,6 +266,170 @@ def export_answer_to_pdf_bytes(ask_data: dict[str, Any]) -> bytes:
         pg = doc[idx]
         pg.draw_line((36, 808), (559, 808), color=c_border, width=0.6)
         pg.insert_text((36, 821), "Lokal Hibrit RAG & PostgreSQL Sistemi — Otomatik Üretilen Kanıtlı Rapor", fontname=f_reg, fontsize=7.5, color=c_muted)
+        pg.insert_text((495, 821), f"Sayfa {idx + 1} / {total_pg}", fontname=f_bold, fontsize=7.5, color=c_muted)
+
+    return doc.tobytes(garbage=3, deflate=True)
+
+
+_NON_BMP_EMOJI_RE = re.compile(r"[\U00010000-\U0010ffff]|[\u2600-\u27bf\ufe0f]")
+
+
+def _strip_md_inline_and_emoji(text: str) -> str:
+    """Segoe UI fontunda kutu (□) basmaması için emojileri, <br> etiketlerini ve ham **bold** yıldızlarını temizler."""
+    no_br = re.sub(r"<br\s*/?>", "; ", text or "", flags=re.IGNORECASE)
+    no_emoji = _NON_BMP_EMOJI_RE.sub("", no_br)
+    no_bold = re.sub(r"\*\*(.+?)\*\*", r"\1", no_emoji)
+    no_code = re.sub(r"`([^`]+)`", r"\1", no_bold)
+    return no_code.strip()
+
+
+def export_study_notes_to_pdf_bytes(note_data: dict[str, Any]) -> bytes:
+    """
+    Üretilen Markdown ders notunu başlıklar, madde işaretleri, tablolar ve sayfa referanslarıyla
+    birlikte temiz, çıktısı alınabilir üniversite A4 PDF ders notuna dönüştürür.
+    """
+    doc = pymupdf.open()
+    has_win_fonts = os.path.exists(_WIN_FONT_REG) and os.path.exists(_WIN_FONT_BOLD)
+    f_reg = "FReg" if has_win_fonts else "helv"
+    f_bold = "FBold" if has_win_fonts else "hebo"
+    f_mono = "FMono" if (has_win_fonts and os.path.exists(_WIN_FONT_MONO)) else f_reg
+
+    c_navy = (15 / 255.0, 23 / 255.0, 42 / 255.0)
+    c_blue = (30 / 255.0, 58 / 255.0, 138 / 255.0)
+    c_sky = (2 / 255.0, 132 / 255.0, 199 / 255.0)
+    c_muted = (71 / 255.0, 85 / 255.0, 105 / 255.0)
+    c_box = (241 / 255.0, 245 / 255.0, 249 / 255.0)
+    c_border = (203 / 255.0, 213 / 255.0, 225 / 255.0)
+    c_white = (1.0, 1.0, 1.0)
+
+    def _new_page() -> tuple[pymupdf.Page, float]:
+        pg = doc.new_page(width=595, height=842)
+        if has_win_fonts:
+            pg.insert_font(fontname="FReg", fontfile=_WIN_FONT_REG)
+            pg.insert_font(fontname="FBold", fontfile=_WIN_FONT_BOLD)
+            if os.path.exists(_WIN_FONT_MONO):
+                pg.insert_font(fontname="FMono", fontfile=_WIN_FONT_MONO)
+        return pg, 38.0
+
+    page, y = _new_page()
+
+    title_str = _strip_md_inline_and_emoji(str(note_data.get("title") or "Yapılandırılmış Ders Notu"))[:78]
+    scope_str = _strip_md_inline_and_emoji(str(note_data.get("scope_label") or "Yüklü Ders Dokümanı"))[:85]
+    chunk_cnt = len(note_data.get("sources") or [])
+    now_str = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
+
+    # Üst Ders Notu Bandı
+    page.draw_rect(pymupdf.Rect(36, 26, 559, 90), fill=c_navy, color=None)
+    page.draw_rect(pymupdf.Rect(36, 26, 559, 30.5), fill=c_sky, color=None)
+    page.insert_text((48, 50), f"DERS NOTU & KONU ÖZETİ: {title_str}", fontname=f_bold, fontsize=11.5, color=c_white)
+    page.insert_text(
+        (48, 69),
+        f"Kapsam: {scope_str}",
+        fontname=f_reg,
+        fontsize=8.3,
+        color=(0.82, 0.90, 0.98),
+    )
+    page.insert_text(
+        (48, 82),
+        f"Tarih: {now_str}   |   Doğrulanan Kaynak Parça Sayısı: {chunk_cnt}",
+        fontname=f_reg,
+        fontsize=7.7,
+        color=(0.72, 0.80, 0.90),
+    )
+    y = 104.0
+
+    raw_md = str(note_data.get("notes_markdown") or "").strip()
+    for raw_line in raw_md.splitlines():
+        s_line = raw_line.strip()
+        if not s_line:
+            y += 5.0
+            continue
+
+        # Bölümler arası yatay ayırıcı (---) geldiğinde yeni bölüm için temiz sayfa veya çizgi başlat
+        if re.fullmatch(r"-{3,}|\*{3,}", s_line):
+            if y > 260:
+                page, y = _new_page()
+            else:
+                page.draw_line((36, y + 4), (559, y + 4), color=c_border, width=1.0)
+                y += 12.0
+            continue
+
+        # Markdown tablo ayırıcı satırı (| --- | --- |)
+        if s_line.startswith("|") and re.fullmatch(r"[\|\s:\-]+", s_line):
+            continue
+
+        # Ana veya Bölüm Başlığı (# veya ##)
+        if s_line.startswith("# ") or s_line.startswith("## "):
+            hdr_txt = _strip_md_inline_and_emoji(s_line.lstrip("#").strip())
+            if not hdr_txt:
+                continue
+            if y > 756:
+                page, y = _new_page()
+            y += 6.0
+            for w_ln in textwrap.wrap(hdr_txt, width=74):
+                page.insert_text((36, y + 11), w_ln, fontname=f_bold, fontsize=10.8, color=c_navy)
+                y += 14.5
+            page.draw_line((36, y + 1), (559, y + 1), color=c_sky, width=1.1)
+            y += 7.0
+            continue
+
+        # Alt Başlık (### veya ####)
+        if s_line.startswith("###"):
+            sub_txt = _strip_md_inline_and_emoji(s_line.lstrip("#").strip())
+            if not sub_txt:
+                continue
+            if y > 768:
+                page, y = _new_page()
+            y += 3.5
+            for w_ln in textwrap.wrap(sub_txt, width=82):
+                page.insert_text((38, y + 9.5), w_ln, fontname=f_bold, fontsize=9.5, color=c_blue)
+                y += 13.0
+            y += 2.0
+            continue
+
+        # Markdown Tablo Satırı (| Sütun 1 | Sütun 2 |)
+        if s_line.startswith("|"):
+            tbl_txt = _strip_md_inline_and_emoji(s_line)
+            wrapped_tbl = textwrap.wrap(tbl_txt, width=96, break_long_words=True) or [tbl_txt]
+            for t_ln in wrapped_tbl:
+                if y + 12.5 > 792:
+                    page, y = _new_page()
+                page.draw_rect(pymupdf.Rect(36, y, 559, y + 12.5), fill=c_box, color=None)
+                page.insert_text((40, y + 9.2), t_ln, fontname=f_mono, fontsize=7.6, color=c_navy)
+                y += 12.8
+            continue
+
+        # Madde İşareti (- veya *)
+        is_bullet = s_line.startswith("- ") or s_line.startswith("* ")
+        clean_txt = _strip_md_inline_and_emoji(s_line[2:] if is_bullet else s_line)
+        if not clean_txt:
+            continue
+
+        wrap_w = 84 if is_bullet else 88
+        wrapped = textwrap.wrap(clean_txt, width=wrap_w, break_long_words=True) or [clean_txt]
+        for idx_l, w_ln in enumerate(wrapped):
+            if y + 13.0 > 792:
+                page, y = _new_page()
+            if is_bullet:
+                prefix = "•  " if idx_l == 0 else "    "
+                page.insert_text((42, y + 9.2), prefix + w_ln, fontname=f_reg, fontsize=9.0, color=c_navy)
+            else:
+                page.insert_text((38, y + 9.2), w_ln, fontname=f_reg, fontsize=9.1, color=c_navy)
+            y += 13.0
+        if is_bullet:
+            y += 1.5
+
+    total_pg = len(doc)
+    for idx in range(total_pg):
+        pg = doc[idx]
+        pg.draw_line((36, 808), (559, 808), color=c_border, width=0.6)
+        pg.insert_text(
+            (36, 821),
+            "Lokal Hibrit RAG Sistemi — Kaynak Doğrulamalı Otomatik Ders Notu",
+            fontname=f_reg,
+            fontsize=7.5,
+            color=c_muted,
+        )
         pg.insert_text((495, 821), f"Sayfa {idx + 1} / {total_pg}", fontname=f_bold, fontsize=7.5, color=c_muted)
 
     return doc.tobytes(garbage=3, deflate=True)

@@ -48,6 +48,8 @@ Designed to eliminate hallucinations on large, multi-format corpora (PDF, scanne
   - PostgreSQL sorgularından dönen yıllık/aylık ve kategorik tabloları algılayarak otomatik interaktif **Altair** çizgi, sütun ve pasta (donut) grafikleri ile KPI özetleri üretir; yanıtları kanıtlarıyla **PDF**, **Excel (`.xlsx`)** ve **Markdown** olarak dışa aktarır.
 - **💬 PostgreSQL Kalıcı Çoklu Sohbet Oturumları (`app/db/chat_store.py`):**
   - Konuşma geçmişini ayrı `app_meta` şemasında kalıcı olarak saklar; tarayıcı kapatılıp açılsa bile sol menüden eski oturumlara ve grafik/kaynak kanıtlarına geri dönülebilir.
+- **🎓 Kaynak Doğrulamalı Ders Notu & Konu Özeti Hazırlayıcı (`app/generation/study_notes.py`, `study_notes_instruction.txt`):**
+  - Yüklü ders kitaplarından, slaytlardan veya el yazısı notlardan **Konu Başlığına**, **Sayfa/Slayt Aralığına** veya **Genel Belge Kapsamına** göre kronolojik, `%100` belgeye sadık ve `[Doküman, Sayfa X]` referanslı üniversite ders notu üretir; sarı fosforlu sayfa doğrulama ve tek tıkla **A4 PDF / Markdown** indirme sunar.
 - **🚀 Anlamsal Önbellek (`>=0.96`) & RTX 4060 Dinamik VRAM Yönetimi (`semantic_cache.py`, `vram_manager.py`):**
   - BGE-M3 kosinüs benzerliği `>=0.96` olan tekrarlı soruları milisaniyede önbellekten döndürür; `qwen3-vl:4b-instruct` ile `qwen2.5:7b` arasında 8 GB VRAM geçişini otomatik yönetir.
 - **🛡️ Güvenlik & Otomatik Değerlendirme (Benchmark):**
@@ -171,13 +173,14 @@ local-rag-system/
 │   │   └── page_renderer.py     # PDF ve görseller üzerinde kaynak cümle fosforlama motoru
 │   └── generation/
 │       ├── relation_checker.py  # Bağlı soru ilişki analizcisi ve konu izolasyon katmanı
+│       ├── study_notes.py       # Konu / sayfa aralığı bazlı akademik ders notu ve özet üretici
 │       └── llm.py               # Çok kaynaklı (RAG + SQL + Vision) sentez, güvenlik kalkanı ve akış
 ├── pages/
 │   ├── 1_Mayin_Tarlasi.py       # Bekleme molaları için sıfır gecikmeli HTML5/JS mini oyun
 │   └── 2_Sirket_Veritabani.py   # Canlı PostgreSQL ER diyagramı, PK/FK tablo şeması ve SQL konsolu
 ├── tests/
-│   └── test_pipeline.py         # 25 kapsamlı birim ve entegrasyon testi
-├── ui.py                        # Streamlit kullanıcı arayüzü (BI grafik, kalıcı oturum, SQL, Vision ve RAG)
+│   └── test_pipeline.py         # 26 kapsamlı birim ve entegrasyon testi
+├── ui.py                        # Streamlit kullanıcı arayüzü (BI grafik, Ders Notu, kalıcı oturum, SQL, Vision)
 ├── run.py                       # FastAPI + PostgreSQL + Qdrant + Streamlit birleşik başlatıcı
 ├── seed_company_db.py           # Kurumsal PostgreSQL veri setini başlatan/sıfırlayan CLI aracı
 ├── eval_golden.py               # 32 senaryoluk RAGAS & PostgreSQL Altın Veri Seti benchmark aracı

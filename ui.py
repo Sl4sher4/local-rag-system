@@ -12,6 +12,7 @@ from app.export.report_exporter import (
     export_answer_to_markdown,
     export_answer_to_pdf_bytes,
     export_sql_results_to_excel_bytes,
+    export_study_notes_to_pdf_bytes,
 )
 from app.ui_notifier import (
     apply_completed_job_to_session,
@@ -297,6 +298,14 @@ with st.sidebar:
         else:
             st.caption("Sunucu çevrimiçi olduğunda `vision_instruction.txt` içeriği burada görüntülenir.")
 
+    with st.expander("🎓 Ders Notu Talimatı (study_notes_instruction.txt)", expanded=False):
+        sn_inst_data = fetch_instruction("/study-notes-instruction") if api_online else None
+        if sn_inst_data:
+            st.caption(f"Aktif Dosya: `study_notes_instruction.txt` ({len(sn_inst_data['content'])} karakter)")
+            st.code(sn_inst_data["content"], language="markdown")
+        else:
+            st.caption("Sunucu çevrimiçi olduğunda `study_notes_instruction.txt` içeriği burada görüntülenir.")
+
     with st.expander("📋 Hata Günlüğü (hatalar.md)", expanded=False):
         err_log_text = read_error_log()
         if err_log_text:
@@ -309,7 +318,13 @@ with st.sidebar:
     st.page_link("pages/2_Sirket_Veritabani.py", label="Şirket Veritabanı (Tablo & PK/FK)", icon="🗄️")
     st.page_link("pages/1_Mayin_Tarlasi.py", label="Mayın Tarlası (Mola Sayfası)", icon="💣")
 
-tab1, tab2 = st.tabs(["📄 1. Çoklu Doküman & URL Yükleme (Ingestion)", "🧠 2. Arama, Rerank & Cevap (Retrieval)"])
+tab1, tab2, tab3 = st.tabs(
+    [
+        "📄 1. Çoklu Doküman & URL Yükleme",
+        "🧠 2. Arama, Rerank & Cevap",
+        "🎓 3. Ders Notu Hazırlayıcı",
+    ]
+)
 
 # --- SEKME 1: INGESTION INSPECTOR ---
 with tab1:
@@ -943,3 +958,277 @@ with tab2:
                                     st.image(c_res["png"], use_container_width=True)
                                 else:
                                     st.warning(c_res["error"])
+
+# --- SEKME 3: DERS NOTU & KONU ÖZETİ HAZIRLAYICI ---
+with tab3:
+    st.subheader("🎓 Kaynak Doğrulamalı Üniversite Ders Notu & Konu Özeti Hazırlayıcı")
+    st.caption(
+        "Yüklediğiniz ders kitaplarından, sunum slaytlarından veya el yazısı notlarınızdan **%100 belgeye sadık ve sayfa referanslı (`[Doküman, Sayfa X]`)** "
+        "yapılandırılmış ders notu üretir; dışarıdan bilgi uydurmaz ve tek tıkla A4 PDF / Markdown olarak indirir."
+    )
+
+    if not api_online:
+        st.warning("Ders notu hazırlamak için FastAPI sunucusunun (`127.0.0.1:8000`) çalışır durumda olması gerekir.")
+    elif not docs:
+        st.info("Henüz yüklü bir ders dokümanı bulunmuyor. Lütfen önce 1. sekmeden PDF, slayt veya ders notu yükleyin.")
+    else:
+        sn_col1, sn_col2, sn_col3 = st.columns([2, 2, 1])
+        sn_doc_options = ["Tüm Yüklü Dokümanlar"] + [f"{d['source']} ({d['chunks']} parça)" for d in docs]
+        sn_raw_sources = [None] + [d["source"] for d in docs]
+
+        with sn_col1:
+            sn_doc_idx = st.selectbox(
+                "📚 Kaynak Ders Dokümanı:",
+                range(len(sn_doc_options)),
+                index=1 if len(docs) == 1 else 0,
+                format_func=lambda i: sn_doc_options[i],
+                key="sn_doc_select",
+            )
+            sn_source = sn_raw_sources[sn_doc_idx]
+
+        mode_map = {
+            "topic": "🎯 Konu / Ünite Başlığına Göre",
+            "page_range": "📑 Sayfa / Slayt Aralığına Göre",
+            "full_doc": "📚 Seçili Belgenin Genel Ders Özeti",
+        }
+        with sn_col2:
+            sn_mode = st.selectbox(
+                "🧭 Not Çıkarma Kapsamı:",
+                list(mode_map.keys()),
+                format_func=lambda k: mode_map[k],
+                key="sn_mode_select",
+            )
+
+        with sn_col3:
+            sn_max_chunks = st.number_input(
+                "Bölüm Derinliği:",
+                min_value=4,
+                max_value=16,
+                value=12,
+                step=2,
+                help="Ders notu çıkarılırken taranacak maksimum geniş (2.000 karakterlik Parent) kaynak bölüm sayısı.",
+                key="sn_max_chunks",
+            )
+
+        style_map = {
+            "comprehensive": "📝 Kapsamlı Ders Notu (Tanımlar + Detaylı Anlatım + Karşılaştırma Tablosu + Vaka Örnekleri + Kritik Noktalar)",
+            "exam_cram": "⚡ Sınav Öncesi Hızlı Tekrar Özeti (Vurucu Hap Bilgiler, Kilit Farklar ve Özet Tablo)",
+            "tables_and_concepts": "📊 Kavram Sözlüğü & Karşılaştırma Tabloları Odaklı Ders Notu",
+        }
+        sn_style = st.selectbox(
+            "📐 Ders Notu Detay ve Şablon Stili:",
+            list(style_map.keys()),
+            format_func=lambda k: style_map[k],
+            key="sn_style_select",
+        )
+
+        sn_topic = ""
+        sn_start_pg = None
+        sn_end_pg = None
+
+        if sn_mode == "topic":
+            sn_topic = st.text_input(
+                "🎯 Çalışmak İstediğiniz Konu veya Ünite Başlığı:",
+                placeholder="Örn: Porter'ın 5 Rekabetçi Gücü ve Stratejiler | Özel IPv4, NAT ve Kapsülleme | Veri Ambarı ve Hadoop",
+                key="sn_topic_input",
+            )
+        elif sn_mode == "page_range":
+            pg_c1, pg_c2, pg_c3 = st.columns([1, 1, 2])
+            with pg_c1:
+                sn_start_pg = int(st.number_input("Başlangıç Sayfası / Slaytı:", min_value=1, value=1, step=1, key="sn_p_start"))
+            with pg_c2:
+                sn_end_pg = int(st.number_input("Bitiş Sayfası / Slaytı:", min_value=1, value=20, step=1, key="sn_p_end"))
+            with pg_c3:
+                sn_topic = st.text_input(
+                    "Not Başlığı (Opsiyonel):",
+                    placeholder="Örn: Hafta 3 - Ağ Katmanları Ders Notu",
+                    key="sn_range_title",
+                )
+        else:
+            sn_topic = st.text_input(
+                "Not Başlığı (Opsiyonel):",
+                value=f"{sn_source} — Genel Ders Notu" if sn_source else "Genel Ders Özeti",
+                key="sn_full_title",
+            )
+
+        sn_extra_focus = st.text_input(
+            "💡 Özel Öğrenci Vurgusu (Opsiyonel):",
+            placeholder="Örn: Vaka analizlerindeki sayısal rakamları ve kavramlar arası farkları özellikle vurgula",
+            key="sn_extra_focus",
+        )
+
+        if st.button("📖 Yapılandırılmış Ders Notunu Hazırla", type="primary", use_container_width=True, key="btn_gen_study_notes"):
+            if sn_mode == "topic" and not sn_topic.strip():
+                st.warning("Lütfen ders notu çıkarılacak konu veya ünite başlığını yazın.")
+            elif sn_mode == "page_range" and sn_start_pg and sn_end_pg and sn_start_pg > sn_end_pg:
+                st.warning("Başlangıç sayfası bitiş sayfasından büyük olamaz.")
+            else:
+                st.session_state["sn_rendered_pages"] = {}
+                st.session_state["sn_active_preview"] = None
+                sn_payload = {
+                    "mode": sn_mode,
+                    "topic": sn_topic.strip() or None,
+                    "source_filter": sn_source,
+                    "start_page": sn_start_pg,
+                    "end_page": sn_end_pg,
+                    "style": sn_style,
+                    "extra_focus": sn_extra_focus.strip() or None,
+                    "max_chunks": int(sn_max_chunks),
+                }
+
+                prog_bar = st.progress(8, text="⏳ %8 — Ders dokümanı taranıyor...")
+                live_box = st.empty()
+                collected_meta: dict = {}
+                notes_tokens: list[str] = []
+                stream_error: Optional[str] = None
+
+                try:
+                    with requests.post(
+                        f"{API_URL}/study-notes/stream",
+                        json=sn_payload,
+                        stream=True,
+                        timeout=(10, 600),
+                    ) as s_resp:
+                        if s_resp.status_code == 404:
+                            # Eski sunucu açıksa senkron uç noktaya yedeklen
+                            sync_r = requests.post(f"{API_URL}/study-notes", json=sn_payload, timeout=(10, 600))
+                            if sync_r.status_code == 200:
+                                st.session_state["study_notes_data"] = sync_r.json()
+                                prog_bar.empty()
+                                st.rerun()
+                            else:
+                                stream_error = sync_r.text
+                        elif s_resp.status_code != 200:
+                            stream_error = s_resp.text
+                        else:
+                            for raw_line in s_resp.iter_lines(decode_unicode=True):
+                                if not raw_line:
+                                    continue
+                                evt = json.loads(raw_line)
+                                e_type = evt.get("type")
+                                if e_type == "progress":
+                                    p_val = max(5, min(100, int(evt.get("percent", 25))))
+                                    prog_bar.progress(p_val, text=f"⏳ %{p_val} — {evt.get('message', '')}")
+                                elif e_type == "metadata":
+                                    collected_meta = {k: v for k, v in evt.items() if k != "type"}
+                                elif e_type == "token":
+                                    notes_tokens.append(evt.get("content", ""))
+                                    if len(notes_tokens) % 6 == 0:
+                                        pct_now = min(98, 68 + len(notes_tokens) // 28)
+                                        prog_bar.progress(pct_now, text=f"✍️ %{pct_now} — Ders notu yazılıyor...")
+                                    with live_box.container(border=True):
+                                        st.markdown("".join(notes_tokens) + " ▌")
+                                elif e_type == "error":
+                                    stream_error = evt.get("content", "Bilinmeyen hata")
+                                elif e_type == "done":
+                                    break
+                except requests.RequestException as exc:
+                    stream_error = f"Sunucu bağlantı hatası: {exc}"
+
+                prog_bar.empty()
+                live_box.empty()
+
+                if stream_error:
+                    st.error(f"Ders notu oluşturulamadı: {stream_error}")
+                elif notes_tokens:
+                    collected_meta["notes_markdown"] = "".join(notes_tokens).strip()
+                    st.session_state["study_notes_data"] = collected_meta
+                    st.toast("🎓 Ders notunuz hazırlandı!", icon="📖")
+
+        if "study_notes_data" in st.session_state:
+            sn_data = st.session_state["study_notes_data"]
+            notes_md_text = sn_data.get("notes_markdown", "")
+            sn_sources = sn_data.get("sources", [])
+
+            st.success(
+                f"✅ **Kapsam:** `{sn_data.get('scope_label', '')}` — "
+                f"**{len(sn_sources)}** doğrulanmış kaynak bölümden kronolojik sırayla üretildi."
+            )
+
+            dl_c1, dl_c2 = st.columns(2)
+            safe_slug = re.sub(r"[^\w\-]+", "_", (sn_data.get("title") or "ders_notu").lower()).strip("_")[:42] or "ders_notu"
+            with dl_c1:
+                st.download_button(
+                    label="📄 Ders Notunu A4 PDF Olarak İndir",
+                    data=export_study_notes_to_pdf_bytes(sn_data),
+                    file_name=f"{safe_slug}_ders_notu.pdf",
+                    mime="application/pdf",
+                    type="primary",
+                    use_container_width=True,
+                    key="dl_study_note_pdf",
+                )
+            with dl_c2:
+                st.download_button(
+                    label="📝 Ders Notunu Markdown (.md) Olarak İndir",
+                    data=notes_md_text.encode("utf-8"),
+                    file_name=f"{safe_slug}_ders_notu.md",
+                    mime="text/markdown",
+                    use_container_width=True,
+                    key="dl_study_note_md",
+                )
+
+            with st.container(border=True):
+                st.markdown(notes_md_text)
+
+            # Ders notundaki [Doküman, Sayfa X] atıflarını orijinal PDF sayfasında sarı fosforlu açma butonları
+            sn_citations = extract_answer_citations(notes_md_text)
+            if "sn_rendered_pages" not in st.session_state:
+                st.session_state["sn_rendered_pages"] = {}
+            if sn_citations:
+                st.caption("🖍️ **Kaynak Doğrulama — Ders Notundaki Sayfaları Orijinal Belgede Sarı Fosforlu Aç:**")
+                sn_pcols = st.columns(min(4, len(sn_citations)))
+                for c_i, (c_doc, c_pg) in enumerate(sn_citations[:12]):
+                    with sn_pcols[c_i % len(sn_pcols)]:
+                        if st.button(f"📄 {c_doc} — S. {c_pg}", key=f"sn_cite_{c_i}_{c_doc}_{c_pg}", use_container_width=True):
+                            matched_t = [
+                                s["text"]
+                                for s in sn_sources
+                                if (s.get("metadata", {}).get("source") or "").lower() == c_doc.lower()
+                                and str(c_pg.split("-")[0]) in str(s.get("metadata", {}).get("page", ""))
+                            ]
+                            if not matched_t:
+                                matched_t = [
+                                    s["text"]
+                                    for s in sn_sources
+                                    if (s.get("metadata", {}).get("source") or "").lower() == c_doc.lower()
+                                ]
+                            hl_t = "\n".join(matched_t[:2])
+                            c_key = f"sn::{c_doc}::{c_pg}"
+                            if c_key not in st.session_state["sn_rendered_pages"]:
+                                with st.spinner(f"`{c_doc}` Sayfa {c_pg} çiziliyor..."):
+                                    st.session_state["sn_rendered_pages"][c_key] = request_highlighted_page(c_doc, c_pg, hl_t)
+                            st.session_state["sn_active_preview"] = (c_doc, c_pg, c_key)
+
+            sn_prev = st.session_state.get("sn_active_preview")
+            if sn_prev:
+                p_doc, p_pg, p_key = sn_prev
+                p_res = st.session_state["sn_rendered_pages"].get(p_key)
+                if p_res:
+                    with st.container(border=True):
+                        hc1, hc2 = st.columns([5, 1])
+                        with hc1:
+                            if p_res["ok"]:
+                                st.markdown(
+                                    f"**🖼️ `{p_doc}` — Sayfa {p_res['resolved_page']}** "
+                                    f"*(✨ {p_res['highlights']} kanıt alanı sarı fosforlu işaretlendi)*"
+                                )
+                            else:
+                                st.warning(p_res["error"])
+                        with hc2:
+                            if st.button("✖ Kapat", key="close_sn_preview", use_container_width=True):
+                                st.session_state["sn_active_preview"] = None
+                                st.rerun()
+                        if p_res["ok"]:
+                            st.image(p_res["png"], use_container_width=True)
+
+            if sn_sources:
+                with st.expander(f"📚 Ders Notunda Kullanılan Kaynak Bölümler ({len(sn_sources)} Bölüm)", expanded=False):
+                    for idx_s, s_blk in enumerate(sn_sources, start=1):
+                        sm = s_blk.get("metadata", {})
+                        st.markdown(
+                            f"**Bölüm #{idx_s}** — `{sm.get('source')} | Sayfa {sm.get('page')}` "
+                            f"{'(`' + sm.get('section') + '`)' if sm.get('section') else ''}"
+                        )
+                        st.write(s_blk.get("expanded_text") or s_blk.get("text"))
+                        if idx_s < len(sn_sources):
+                            st.divider()
